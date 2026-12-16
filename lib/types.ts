@@ -72,6 +72,19 @@ export interface TelegramLoginState {
   error?: string;
 }
 
+/** One signed-in (or signed-out-by-Telegram) Telegram account. id: "main" or 8 hex characters. */
+export interface TelegramAccount {
+  id: string;
+  /** Display name and @username or phone. */
+  name?: string;
+  connected: boolean;
+  /** Why its session was dropped: sign in again. */
+  error?: string;
+  ownerId?: string;
+  lastSync?: number;
+  syncError?: string;
+}
+
 export interface FacebookPage {
   id: string;
   name: string;
@@ -79,13 +92,40 @@ export interface FacebookPage {
   /** Sealed (encrypted) Page access token. Never sent to the browser. */
   token: string;
   connectedAt: number;
+  /** Whether the Page is subscribed to this app's webhook (messages reach the inbox), and why not. */
+  subscribed?: boolean;
+  subscribeError?: string;
+  /** Facebook refused the Page's token (password changed, app removed…): connect the Page again. */
+  tokenError?: string;
+  /** Last time the Page was checked. */
+  checkedAt?: number;
+}
+
+/** A connected Page as the browser sees it (no token). */
+export type FacebookPageInfo = Omit<FacebookPage, "token">;
+
+/** How far the Messenger setup has got (see the Facebook card's checklist). */
+export interface MessengerSetup {
+  /** App ID and App secret are saved. */
+  app: boolean;
+  /** A verify token is saved (Meta needs it to verify the webhook). */
+  verifyTokenSet: boolean;
+  /** Admins only: the verify token to paste into Meta. */
+  verifyToken?: string;
+  /** When Meta last verified the webhook URL. */
+  verifiedAt?: number;
+  /** When the last signed webhook call from Meta arrived. */
+  lastEventAt?: number;
 }
 
 export interface AppStatus {
   telegram: PlatformStatus;
-  /** ownerId: app user who connected the account (missing on older connections). */
-  telegramUser: PlatformStatus & { available: boolean; login: TelegramLoginState; ownerId?: string };
-  messenger: PlatformStatus & { oauthAvailable: boolean; pages: { id: string; name: string; picture?: string }[] };
+  /**
+   * Your own Telegram accounts. The top-level fields sum them up (connected if any is; ownerId of the first);
+   * `accounts` has each one. ownerId: app user who connected it (missing on older connections).
+   */
+  telegramUser: PlatformStatus & { available: boolean; login: TelegramLoginState; ownerId?: string; accounts: TelegramAccount[] };
+  messenger: PlatformStatus & { oauthAvailable: boolean; pages: FacebookPageInfo[]; setup: MessengerSetup };
   demo: boolean;
   publicUrl?: string;
 }

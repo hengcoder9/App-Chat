@@ -3,6 +3,7 @@ import { deleteFile, readFile, usingBlob } from "@/lib/files";
 import { webmOpusToOgg } from "@/lib/ogg";
 import { loadHistory, telegramMediaUrl } from "@/lib/platforms/telegram-user";
 import { sendToConversation } from "@/lib/send";
+import { MAIN } from "@/lib/tg-accounts";
 import { getConversation, listMessages } from "@/lib/store";
 import { INCOMING_PATH, MAX_UPLOAD_BYTES, cleanFileName, type OutgoingFile } from "@/lib/uploads";
 import type { Message } from "@/lib/types";
@@ -29,7 +30,7 @@ export async function GET(_req: Request, ctx: Ctx) {
   return Response.json(await listMessages(id));
 }
 
-/** Messages saved before media links existed: point their files at the Telegram media route. */
+/** Messages saved before media links existed (so before there could be more than one account, "main"): point their files at the Telegram media route. */
 function withMediaLinks(m: Message): Message {
   const ref = /^(-?\d+):(\d+)$/.exec(m.externalId ?? "");
   if (!ref || !m.attachments?.some((a) => !a.url && ["image", "video", "audio", "file"].includes(a.kind))) return m;
@@ -38,7 +39,7 @@ function withMediaLinks(m: Message): Message {
     attachments: m.attachments.map((a) =>
       a.url || !["image", "video", "audio", "file"].includes(a.kind)
         ? a
-        : { ...a, url: telegramMediaUrl(ref[1], ref[2]), voice: a.voice ?? (a.label?.startsWith("🎤") || undefined) },
+        : { ...a, url: telegramMediaUrl(MAIN, ref[1], ref[2]), voice: a.voice ?? (a.label?.startsWith("🎤") || undefined) },
     ),
   };
 }

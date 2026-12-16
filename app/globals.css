@@ -11,7 +11,18 @@
 }
 
 html, body { height: 100%; }
-body { background: var(--color-paper); color: var(--color-ink); }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+/* Scrolling only: no pinch or double-tap zoom (iOS also needs components/NoZoom.tsx). */
+html, body { touch-action: pan-x pan-y; overscroll-behavior: none; }
+body { background: var(--color-paper); color: var(--color-ink); -webkit-tap-highlight-color: transparent; }
+
+/* Phones zoom into any field with text under 16px when it gets focus. */
+@media (pointer: coarse) {
+  input, textarea, select { font-size: 16px !important; }
+}
+
+/* Room for the iPhone home bar under bottom bars. */
+.pb-safe { padding-bottom: max(env(safe-area-inset-bottom), 0px); }
 
 .scroll-thin { scrollbar-width: thin; scrollbar-color: #d1d5db transparent; }
 

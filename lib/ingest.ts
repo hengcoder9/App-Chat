@@ -47,7 +47,11 @@ export interface IncomingInput {
 
 /** Stores a message coming from a platform (or sent by us) and records the change for open inboxes. */
 export async function ingest(input: IncomingInput): Promise<{ message: Message; conversation: Conversation } | null> {
-  const id = input.source === "user" ? conversationId(input.platform, `u${input.chatId}`) : conversationId(input.platform, input.chatId);
+  // Your own Telegram accounts: "main" keeps telegram:u<chat>, any other is telegram:u<account>_<chat> (lib/tg-accounts.ts).
+  const id =
+    input.source === "user"
+      ? conversationId(input.platform, input.accountId ? `u${input.accountId}_${input.chatId}` : `u${input.chatId}`)
+      : conversationId(input.platform, input.chatId);
   const at = input.at ?? Date.now();
 
   const message: Message = {

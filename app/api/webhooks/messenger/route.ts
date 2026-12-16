@@ -1,5 +1,5 @@
 import { loadSettings } from "@/lib/config";
-import { handleMessengerWebhook, verifySignature, verifySubscription } from "@/lib/platforms/messenger";
+import { handleMessengerWebhook, noteWebhookEvent, noteWebhookVerified, verifySignature, verifySubscription } from "@/lib/platforms/messenger";
 
 /** Settings must be readable: without them the verify token / App secret checks can't be trusted. */
 async function settingsReady(): Promise<boolean> {
@@ -16,7 +16,10 @@ async function settingsReady(): Promise<boolean> {
 export async function GET(req: Request) {
   if (!(await settingsReady())) return new Response("Try again later", { status: 503 });
   const challenge = verifySubscription(new URL(req.url).searchParams);
-  return challenge ? new Response(challenge) : new Response("Forbidden", { status: 403 });
+  if (!challenge) return new Response("Forbidden", { status: 403 });
+  // Shown in Settings, so the admin can see Meta accepted the webhook.
+  await noteWebhookVerified();
+  return new Response(challenge);
 }
 
 /**
@@ -30,6 +33,7 @@ export async function POST(req: Request) {
   if (!verifySignature(raw, req.headers.get("x-hub-signature-256"))) {
     return new Response("Bad signature", { status: 401 });
   }
+  await noteWebhookEvent();
   let body: unknown;
   try {
     body = JSON.parse(raw);

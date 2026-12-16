@@ -1,10 +1,11 @@
 import { getJson, putFile } from "./files";
 import { downloadMessageMedia, TelegramBusyError } from "./platforms/telegram-user";
 import { getMeta, kvGet, kvSet, setMeta } from "./store";
+import { mediaKey } from "./tg-accounts";
 
 /*
  * Photos, videos, voice messages and files from your Telegram account, stored (lib/files.ts) as
- * media/tg/<peer>_<message>, so each is downloaded from Telegram once. Its name and type are kept in
+ * media/tg/[<account>/]<peer>_<message>, so each is downloaded from Telegram once. Its name and type are kept in
  * the database (meta "tg.media.info:<key>"), not in a second stored file: on Vercel Blob that saves a
  * write and a read per file, and Blob writes are the scarce kind of operation.
  * A download needs the account's Telegram connection, which only one instance may hold at a time,
@@ -23,11 +24,11 @@ const g = globalThis as unknown as { __tgMedia?: Map<string, Promise<MediaResult
 const inflight = (g.__tgMedia ??= new Map());
 
 /** Callers must pass validated values: peer and id are integers. */
-export function telegramMedia(peer: string, id: number): Promise<MediaResult> {
-  const key = `media/tg/${peer}_${id}`;
+export function telegramMedia(acct: string, peer: string, id: number): Promise<MediaResult> {
+  const key = mediaKey(acct, peer, id);
   let p = inflight.get(key);
   if (!p) {
-    p = fetchMedia(key, peer, id).finally(() => inflight.delete(key));
+    p = fetchMedia(key, acct, peer, id).finally(() => inflight.delete(key));
     inflight.set(key, p);
   }
   return p;
@@ -50,7 +51,7 @@ async function storedInfo(key: string): Promise<Info | null> {
   return getJson<Info>(`${key}.json`).catch(() => null);
 }
 
-async function fetchMedia(key: string, peer: string, id: number): Promise<MediaResult> {
+async function fetchMedia(key: string, acct: string, peer: string, id: number): Promise<MediaResult> {
   const info = await storedInfo(key);
   if (info) return { key, name: info.name, mime: info.mime };
   const no = await kvGet<"missing" | "too-large">(NO + key);
@@ -58,7 +59,7 @@ async function fetchMedia(key: string, peer: string, id: number): Promise<MediaR
 
   let m: Awaited<ReturnType<typeof downloadMessageMedia>>;
   try {
-    m = await downloadMessageMedia(peer, id);
+    m = await downloadMessageMedia(acct, peer, id);
   } catch (e) {
     if (e instanceof TelegramBusyError) return "busy";
     // Telegram's 400s (MSG_ID_INVALID, PEER_ID_INVALID, CHANNEL_PRIVATE…): there's nothing to get.

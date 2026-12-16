@@ -1,6 +1,7 @@
 import { requireUser } from "@/lib/auth";
 import { serveStored } from "@/lib/files";
 import { telegramMedia } from "@/lib/tg-media";
+import { parseAccount } from "@/lib/tg-accounts";
 
 // A first view downloads the file from Telegram (up to 50 MB) and stores it before serving it:
 // up to ~150 s for Telegram (see downloadMessageMedia) plus the upload to storage.
@@ -13,8 +14,9 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const peer = url.searchParams.get("peer") ?? "";
   const id = Number(url.searchParams.get("id"));
-  if (!/^-?\d{1,20}$/.test(peer) || !Number.isSafeInteger(id) || id <= 0) return new Response("Bad request", { status: 400 });
-  const m = await telegramMedia(peer, id);
+  const acct = parseAccount(url.searchParams.get("acct"));
+  if (!acct || !/^-?\d{1,20}$/.test(peer) || !Number.isSafeInteger(id) || id <= 0) return new Response("Bad request", { status: 400 });
+  const m = await telegramMedia(acct, peer, id);
   if (m === "too-large") return new Response("This file is over 50 MB. Open it in Telegram.", { status: 413 });
   if (m === "missing") return new Response("Not found", { status: 404 });
   if (m === "busy") return new Response("Telegram is busy. Try again in a few seconds.", { status: 503, headers: { "retry-after": "5", "cache-control": "no-store" } });

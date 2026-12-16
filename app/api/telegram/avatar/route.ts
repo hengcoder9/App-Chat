@@ -2,6 +2,7 @@ import { after } from "next/server";
 import { requireUser } from "@/lib/auth";
 import { syncTelegram } from "@/lib/platforms/telegram-user";
 import { chatAvatar } from "@/lib/tg-avatars";
+import { parseAccount } from "@/lib/tg-accounts";
 
 // A missing photo nudges a Telegram sync in after(): up to ~110 s (see syncTelegram).
 export const maxDuration = 300;
@@ -16,10 +17,11 @@ export async function GET(req: Request) {
   const peer = q.get("peer") ?? "";
   const photo = q.get("photo") ?? "";
   const dc = Number(q.get("dc"));
+  const acct = parseAccount(q.get("acct"));
   // Telegram's data centers are 1-5. The download uses the one stored with the chat, not this one.
-  if (!INT.test(peer) || !INT.test(photo) || !Number.isInteger(dc) || dc < 1 || dc > 5) return new Response("Bad request", { status: 400 });
+  if (!acct || !INT.test(peer) || !INT.test(photo) || !Number.isInteger(dc) || dc < 1 || dc > 5) return new Response("Bad request", { status: 400 });
 
-  const r = await chatAvatar(req, peer, photo);
+  const r = await chatAvatar(req, acct, peer, photo);
   // No photo on Telegram: cache the "no" for a while, the page shows initials.
   if (r === "missing") return new Response("Not found", { status: 404, headers: { "cache-control": "private, max-age=600" } });
   if (r === "pending") {

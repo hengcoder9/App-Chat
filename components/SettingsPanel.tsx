@@ -54,7 +54,7 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
         <div className="space-y-4 p-5">
           <AccountCard
             user={user}
-            telegramConnected={Boolean(status?.telegramUser.connected && (!status.telegramUser.ownerId || status.telegramUser.ownerId === user.id))}
+            telegramConnected={Boolean(status?.telegramUser.accounts?.some((a) => a.connected && (!a.ownerId || a.ownerId === user.id)))}
             onUserChange={onUserChange}
           />
           <TelegramAccountCard s={status?.telegramUser} isAdmin={user.role === "admin"} onChanged={onRefresh} />

@@ -165,6 +165,8 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   const [messages, setMessages] = useState<Record<string, Message[]>>({});
   const [activeId, setActiveId] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
+  /** With several Telegram accounts: show only this one's chats (null: all). */
+  const [tgAccount, setTgAccount] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<Status | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -478,10 +480,22 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     }
     return u;
   }, [all]);
+  /** Short names of the Telegram accounts, when there is more than one (else empty: nothing to tell apart). */
+  const tgAccounts = useMemo(() => {
+    const list = status?.telegramUser.accounts ?? [];
+    return list.length > 1 ? list.map((a) => ({ id: a.id, name: (a.name ?? "Account").replace(/\s*\(.*\)$/, "") || "Account" })) : [];
+  }, [status]);
+  const accountName = (c: Conversation) => (c.platform === "telegram" && c.source === "user" ? tgAccounts.find((a) => a.id === (c.accountId || "main"))?.name : undefined);
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return all.filter((c) => (filter === "all" || c.platform === filter) && (!q || c.title.toLowerCase().includes(q) || c.lastText.toLowerCase().includes(q)));
-  }, [all, filter, query]);
+    const acct = filter === "telegram" && tgAccounts.some((a) => a.id === tgAccount) ? tgAccount : null;
+    return all.filter(
+      (c) =>
+        (filter === "all" || c.platform === filter) &&
+        (!acct || (c.source === "user" && (c.accountId || "main") === acct)) &&
+        (!q || c.title.toLowerCase().includes(q) || c.lastText.toLowerCase().includes(q)),
+    );
+  }, [all, filter, query, tgAccount, tgAccounts]);
 
   useEffect(() => {
     document.title = unreadBy.all ? `(${unreadBy.all}) Chating` : "Chating";
@@ -533,21 +547,18 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
                 <span className={`size-1.5 rounded-full ${live ? "bg-emerald-500" : "bg-gray-300"}`} />
                 {live ? "Live" : "Offline"}
               </span>
-              <button onClick={() => setShowSettings(true)} className="rounded-lg p-1.5 text-muted hover:bg-paper sm:hidden" aria-label="Connections">
-                <Icon d={paths.settings} className="size-5" />
-              </button>
             </div>
           </div>
           <label className="mt-3 flex items-center gap-2 rounded-xl bg-paper px-3 py-2 text-sm focus-within:ring-2 focus-within:ring-messenger/30">
             <Icon d={paths.search} className="size-4 text-muted" />
             <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search chats" className="w-full bg-transparent outline-none placeholder:text-muted" />
           </label>
-          <div className="mt-3 flex flex-wrap gap-1.5">
+          <div className="-mx-4 mt-3 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]">
             {(["all", "messenger", "telegram"] as Filter[]).map((f) => (
               <button
                 key={f}
                 onClick={() => setFilter(f)}
-                className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${filter === f ? "bg-ink text-white" : "bg-paper text-ink/70 hover:bg-line"}`}
+                className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${filter === f ? "bg-ink text-white" : "bg-paper text-ink/70 hover:bg-line"}`}
               >
                 {f !== "all" && <PlatformIcon platform={f} className={`size-3.5 ${filter === f ? "text-white" : platformText(f)}`} />}
                 {f === "all" ? "All" : platformName(f)}
@@ -555,6 +566,19 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
               </button>
             ))}
           </div>
+          {filter === "telegram" && tgAccounts.length > 0 && (
+            <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]">
+              {[{ id: null as string | null, name: "All accounts" }, ...tgAccounts].map((a) => (
+                <button
+                  key={a.id ?? "all"}
+                  onClick={() => setTgAccount(a.id)}
+                  className={`shrink-0 rounded-full border px-3 py-0.5 text-xs font-medium transition ${tgAccount === a.id ? "border-telegram bg-telegram/10 text-telegram" : "border-line text-ink/70 hover:bg-paper"}`}
+                >
+                  {a.name}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {noneConnected && (
@@ -588,6 +612,24 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
             <li className="px-4 py-16 text-center text-sm text-muted">{query ? "No chats match your search." : "No chats yet. Messages will appear here as soon as someone writes to you."}</li>
           )}
         </ul>
+
+        {/* Phones: the side rail is hidden, so its links live in a bottom bar. */}
+        <nav className="pb-safe flex shrink-0 border-t border-line bg-white sm:hidden">
+          <TabLink label="Chats" active onClick={() => setFilter("all")} badge={unreadBy.all}>
+            <Icon d={paths.inbox} className="size-6" />
+          </TabLink>
+          <TabLink label="Dashboard" href="/dashboard">
+            <Icon d={paths.chart} className="size-6" />
+          </TabLink>
+          {user.role === "admin" && (
+            <TabLink label="Admin" href="/admin">
+              <Icon d={paths.shield} className="size-6" />
+            </TabLink>
+          )}
+          <TabLink label="Settings" onClick={() => setShowSettings(true)} dot={noneConnected ? "amber" : undefined}>
+            <UserAvatar name={user.name} src={user.avatarUrl} className="size-6 text-[10px]" />
+          </TabLink>
+        </nav>
       </aside>
 
       {/* Chat */}
@@ -596,6 +638,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
           <ChatView
             key={active.id}
             conversation={active}
+            accountName={accountName(active)}
             messages={messages[active.id]}
             onBack={() => setActiveId(null)}
             onSend={(m, p) => send(active, m, p)}
@@ -628,6 +671,26 @@ function RailButton({ active, onClick, label, badge, dot, children }: { active: 
       {!!badge && <span className="absolute -top-0.5 -right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">{badge > 99 ? "99+" : badge}</span>}
       {dot && <span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-amber-500" />}
     </button>
+  );
+}
+
+/** One item of the phone bottom bar: a link to another page, or a button. */
+function TabLink({ label, href, onClick, active, badge, dot, children }: { label: string; href?: string; onClick?: () => void; active?: boolean; badge?: number; dot?: "amber"; children: React.ReactNode }) {
+  const body = (
+    <>
+      <span className="relative">
+        {children}
+        {!!badge && <span className="absolute -top-1.5 -right-2.5 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">{badge > 99 ? "99+" : badge}</span>}
+        {dot && <span className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-2 ring-white" />}
+      </span>
+      <span className="text-[11px] font-medium">{label}</span>
+    </>
+  );
+  const cls = `flex min-h-14 flex-1 flex-col items-center justify-center gap-0.5 py-1.5 ${active ? "text-ink" : "text-muted"}`;
+  return href ? (
+    <a href={href} className={cls}>{body}</a>
+  ) : (
+    <button onClick={onClick} className={cls}>{body}</button>
   );
 }
 
@@ -664,6 +727,7 @@ function postForm(url: string, form: FormData, onProgress: (p: number) => void):
 
 function ChatView({
   conversation: c,
+  accountName,
   messages,
   onBack,
   onSend,
@@ -671,6 +735,8 @@ function ChatView({
   onDiscard,
 }: {
   conversation: Conversation;
+  /** Which of your Telegram accounts this chat is on (only when there are several). */
+  accountName?: string;
   messages?: Message[];
   onBack: () => void;
   onSend: (m: Outgoing, onProgress: (p: number) => void) => Promise<string | null>;
@@ -710,24 +776,28 @@ function ChatView({
   return (
     // The whole chat (messages, header and message box) accepts a dropped file.
     <div {...dropProps} className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center gap-3 border-b border-line bg-white px-4 py-3">
-        <button onClick={onBack} className="-ml-1 rounded-lg p-1 text-muted hover:bg-paper md:hidden" aria-label="Back">
+      <header className="flex items-center gap-2.5 border-b border-line bg-white px-2 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
+        <button onClick={onBack} className="grid size-10 shrink-0 place-items-center rounded-lg text-muted hover:bg-paper md:hidden" aria-label="Back">
           <Icon d={paths.back} />
         </button>
         <Avatar c={c} size="size-10" />
         <div className="min-w-0 flex-1">
           <div className="truncate font-semibold">{c.title}</div>
-          <div className="truncate text-xs text-muted">{c.subtitle}</div>
+          <div className="truncate text-xs text-muted">
+            {c.subtitle}
+            {accountName && <span className="sm:hidden"> · via {accountName}</span>}
+          </div>
         </div>
-        <span className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${c.platform === "telegram" ? "bg-telegram/10 text-telegram" : "bg-messenger/10 text-messenger"}`}>
+        {/* Phones show only the icon, so the chat name gets the room. */}
+        <span title={platformName(c.platform)} className={`flex shrink-0 items-center gap-1.5 rounded-full p-1.5 text-xs font-medium sm:px-2.5 sm:py-1 ${c.platform === "telegram" ? "bg-telegram/10 text-telegram" : "bg-messenger/10 text-messenger"}`}>
           <PlatformIcon platform={c.platform} className="size-3.5" />
-          {platformName(c.platform)}
-          {c.demo && <span className="text-muted">· sample</span>}
-          {c.platform === "telegram" && !c.demo && <span className="opacity-70">· {c.source === "user" ? "account" : "bot"}</span>}
+          <span className="hidden sm:inline">{platformName(c.platform)}</span>
+          {c.demo && <span className="hidden text-muted sm:inline">· sample</span>}
+          {c.platform === "telegram" && !c.demo && <span className="hidden opacity-70 sm:inline">· {c.source === "user" ? accountName ?? "account" : "bot"}</span>}
         </span>
       </header>
 
-      <div ref={scroller} className={`scroll-thin relative flex-1 overflow-y-auto px-4 py-4 sm:px-8 ${dragging ? "bg-messenger/5 ring-2 ring-messenger/40 ring-inset" : ""}`}>
+      <div ref={scroller} className={`scroll-thin relative flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-8 ${dragging ? "bg-messenger/5 ring-2 ring-messenger/40 ring-inset" : ""}`}>
         {dragging && <div className="pointer-events-none sticky top-2 z-10 mx-auto w-fit rounded-full bg-white px-4 py-1.5 text-sm font-medium text-ink shadow">Drop to attach</div>}
         {!messages && <div className="py-10 text-center text-sm text-muted">Loading…</div>}
         {messages?.map((m, i) => {
@@ -744,7 +814,7 @@ function ChatView({
                 </div>
               )}
               <div className={`animate-pop flex ${out ? "justify-end" : "justify-start"} ${groupedWithNext ? "mb-0.5" : "mb-3"}`}>
-                <div className={`max-w-[78%] sm:max-w-[65%]`}>
+                <div className="max-w-[85%] min-w-0 sm:max-w-[65%]">
                   {m.senderName && !out && (!prev || prev.senderName !== m.senderName || newDay) && <div className="mb-0.5 ml-3 text-[11px] font-medium text-muted">{m.senderName}</div>}
                   <div className={`rounded-2xl px-3.5 py-2 text-[14.5px] leading-snug shadow-sm ${out ? `${outBubble} rounded-br-md` : "rounded-bl-md bg-white"} ${m.status === "failed" ? "opacity-60" : ""}`}>
                     {m.attachments?.map((a, k) => <AttachmentView key={k} a={a} out={out} />)}

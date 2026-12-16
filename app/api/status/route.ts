@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  const [telegram, telegramUser, messenger] = await Promise.all([telegramStatus(), telegramUserStatus(), messengerStatus()]);
+  const [telegram, telegramUser, messenger] = await Promise.all([telegramStatus(), telegramUserStatus(), messengerStatus(auth.role === "admin")]);
   const missing = missingDeployEnv();
   const status: AppStatus & { uploads: "blob" | "form"; setupError?: string } = {
     telegram,

@@ -208,7 +208,8 @@ function Segmented<T extends string | number>({ label, value, options, onChange 
 
 function Card({ title, subtitle, className = "", action, children }: { title: string; subtitle?: string; className?: string; action?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <section className={`rounded-2xl border border-line bg-white p-5 shadow-sm ${className}`}>
+    // min-w-0: in a grid, wide content (the heatmap) scrolls inside the card instead of widening the page.
+    <section className={`min-w-0 rounded-2xl border border-line bg-white p-4 shadow-sm sm:p-5 ${className}`}>
       <div className="mb-4 flex items-start justify-between gap-3">
         <div>
           <h2 className="font-semibold">{title}</h2>

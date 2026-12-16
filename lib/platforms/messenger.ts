@@ -4,7 +4,7 @@ import { publish } from "../events";
 import { ingest } from "../ingest";
 import { seal, unseal } from "../secure";
 import { deleteConversation, getConversation, getMeta, isTransientError, listConversations, setMeta } from "../store";
-import type { Attachment, FacebookPage, PlatformStatus } from "../types";
+import type { Attachment, FacebookPage, FacebookPageInfo, MessengerSetup, PlatformStatus } from "../types";
 import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg } from "../config";
 
@@ -40,6 +40,16 @@ async function savePages(pages: FacebookPage[]) {
   await setMeta(PAGES_KEY, JSON.stringify(pages));
 }
 
+/** Changes one Page's record, read fresh so a change to another Page made meanwhile isn't undone. */
+async function updatePage(pageId: string, patch: Partial<FacebookPage>) {
+  const pages = await listPages();
+  const i = pages.findIndex((p) => p.id === pageId);
+  if (i < 0) return;
+  pages[i] = { ...pages[i], ...patch };
+  await savePages(pages);
+  g.__fbStatus = undefined;
+}
+
 /** Token for a Page: a Page connected with Facebook Login, else MESSENGER_PAGE_ACCESS_TOKEN. */
 async function tokenFor(pageId?: string): Promise<string> {
   const pages = await listPages();
@@ -49,12 +59,26 @@ async function tokenFor(pageId?: string): Promise<string> {
 
 export const messengerConfigured = async () => Boolean(envToken() || (await listPages()).length);
 
-async function gget<T>(path: string, params: Record<string, string>): Promise<T> {
-  const r = await fetch(`${graph()}/${path}?${new URLSearchParams(params)}`);
-  const j = (await r.json()) as T & { error?: { message: string } };
-  if (!r.ok || j.error) throw new Error(`Facebook: ${j.error?.message ?? r.status}`);
+/** A Graph API error, with Facebook's error code (190: the access token is no longer valid). */
+export class FacebookError extends Error {
+  constructor(
+    message: string,
+    readonly code?: number,
+  ) {
+    super(message);
+    this.name = "FacebookError";
+  }
+}
+
+type GraphError = { error?: { message: string; code?: number } };
+
+async function answer<T>(r: Response): Promise<T> {
+  const j = (await r.json().catch(() => ({}))) as T & GraphError;
+  if (!r.ok || j.error) throw new FacebookError(`Facebook: ${j.error?.message ?? r.status}`, j.error?.code);
   return j;
 }
+
+const gget = async <T>(path: string, params: Record<string, string>): Promise<T> => answer<T>(await fetch(`${graph()}/${path}?${new URLSearchParams(params)}`));
 
 async function gpost<T>(path: string, token: string, body: unknown, method = "POST"): Promise<T> {
   const r = await fetch(`${graph()}/${path}?access_token=${encodeURIComponent(token)}`, {
@@ -62,10 +86,63 @@ async function gpost<T>(path: string, token: string, body: unknown, method = "PO
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  const j = (await r.json()) as T & { error?: { message: string } };
-  if (!r.ok || j.error) throw new Error(`Facebook: ${j.error?.message ?? r.status}`);
-  return j;
+  return answer<T>(r);
 }
+
+/** Facebook no longer accepts this token (code 190): the Page must be connected again. */
+const tokenDead = (e: unknown) => e instanceof FacebookError && e.code === 190;
+const RECONNECT = "Facebook no longer accepts this Page's access (password changed, or the app was removed from the Page). Connect it again with “Continue with Facebook”.";
+
+/** Records a dead token on the Page, so the card asks to connect it again. Never throws. */
+async function noteSendError(e: unknown, pageId?: string) {
+  if (!tokenDead(e)) return;
+  // Without a Page id the send used the first Page, unless MESSENGER_PAGE_ACCESS_TOKEN was used instead.
+  const id = pageId ?? (!envToken() ? (await listPages())[0]?.id : undefined);
+  if (id) await updatePage(id, { tokenError: RECONNECT, checkedAt: Date.now() }).catch(() => {});
+}
+
+/* ---------- webhook subscription of a Page ---------- */
+
+const FIELDS = ["messages", "message_echoes", "messaging_postbacks"];
+
+/** Subscribes a Page to this app's webhook, so its messages are sent here. */
+async function subscribe(pageId: string, token: string): Promise<Pick<FacebookPage, "subscribed" | "subscribeError" | "tokenError">> {
+  try {
+    await gpost(`${pageId}/subscribed_apps`, token, { subscribed_fields: FIELDS });
+    return { subscribed: true, subscribeError: undefined, tokenError: undefined };
+  } catch (e) {
+    if (tokenDead(e)) return { subscribed: false, tokenError: RECONNECT };
+    return { subscribed: false, subscribeError: (e as Error).message };
+  }
+}
+
+/**
+ * Checks a connected Page: is its token still accepted, and is it subscribed to this app's webhook
+ * with the message fields? Subscribes it again when it isn't. Returns the Page as it is now.
+ */
+export async function checkPage(pageId: string): Promise<FacebookPageInfo | undefined> {
+  const page = (await listPages()).find((p) => p.id === pageId);
+  if (!page) return undefined;
+  const token = unseal(page.token);
+  let patch: Partial<FacebookPage>;
+  if (!token) {
+    patch = { subscribed: false, tokenError: "This Page's saved access can't be read (the app's AUTH_SECRET changed). Connect it again." };
+  } else {
+    try {
+      const subs = await gget<{ data: { id: string; subscribed_fields?: string[] }[] }>(`${pageId}/subscribed_apps`, { access_token: token });
+      const ours = subs.data.find((a) => a.id === appId());
+      const complete = ours && FIELDS.every((f) => ours.subscribed_fields?.includes(f));
+      patch = complete ? { subscribed: true, subscribeError: undefined, tokenError: undefined } : await subscribe(pageId, token);
+    } catch (e) {
+      patch = tokenDead(e) ? { subscribed: false, tokenError: RECONNECT } : { subscribeError: (e as Error).message };
+    }
+  }
+  await updatePage(pageId, { ...patch, checkedAt: Date.now() });
+  const now = (await listPages()).find((p) => p.id === pageId);
+  return now && pageInfo(now);
+}
+
+const pageInfo = ({ token: _token, ...info }: FacebookPage): FacebookPageInfo => info;
 
 /* ---------- Facebook Login (OAuth) ---------- */
 
@@ -104,10 +181,9 @@ export async function completeFacebookLogin(code: string, redirectUri: string): 
   const pages = (await listPages()).filter((p) => !accounts.data.some((a) => a.id === p.id));
   const added: FacebookPage[] = [];
   for (const a of accounts.data) {
-    await gpost(`${a.id}/subscribed_apps`, a.access_token, { subscribed_fields: ["messages", "message_echoes", "messaging_postbacks"] }).catch((e) =>
-      console.error(`[messenger] subscribe ${a.name} failed:`, (e as Error).message),
-    );
-    const page: FacebookPage = { id: a.id, name: a.name, picture: a.picture?.data?.url, token: seal(a.access_token), connectedAt: Date.now() };
+    const sub = await subscribe(a.id, a.access_token);
+    if (!sub.subscribed) console.error(`[messenger] subscribe ${a.name} failed:`, sub.subscribeError ?? sub.tokenError);
+    const page: FacebookPage = { id: a.id, name: a.name, picture: a.picture?.data?.url, token: seal(a.access_token), connectedAt: Date.now(), checkedAt: Date.now(), ...sub };
     pages.push(page);
     added.push(page);
   }
@@ -133,10 +209,10 @@ export async function disconnectPage(pageId: string) {
 /** Imports the Page's 25 most recent Messenger conversations (last 20 messages each). */
 async function importConversations(pageId: string) {
   const token = await tokenFor(pageId);
-  type Msg = { id: string; message?: string; created_time: string; from?: { id: string; name?: string } };
+  type Msg = { id: string; message?: string; created_time: string; from?: { id: string; name?: string }; attachments?: { data: GraphAttachment[] }; sticker?: string };
   const res = await gget<{ data: { participants?: { data: { id: string; name?: string }[] }; messages?: { data: Msg[] } }[] }>(`${pageId}/conversations`, {
     platform: "messenger",
-    fields: "participants,updated_time,messages.limit(20){id,message,created_time,from}",
+    fields: "participants,updated_time,messages.limit(20){id,message,created_time,from,sticker,attachments{mime_type,name,size,file_url,image_data{url},video_data{url}}}",
     limit: "25",
     access_token: token,
   });
@@ -156,7 +232,7 @@ async function importConversations(pageId: string) {
         messageId: m.id,
         direction: m.from?.id === pageId ? "out" : "in",
         text: m.message ?? "",
-        attachments: m.message ? undefined : [{ kind: "other", label: "Attachment" }],
+        attachments: importedAttachments(m.attachments?.data, m.sticker),
         at: Date.parse(m.created_time),
         countUnread: false,
       });
@@ -164,15 +240,61 @@ async function importConversations(pageId: string) {
   }
 }
 
+/** An attachment as the Graph API lists it on a stored message. */
+type GraphAttachment = { mime_type?: string; name?: string; size?: number; file_url?: string; image_data?: { url?: string }; video_data?: { url?: string } };
+
+function importedAttachments(list?: GraphAttachment[], sticker?: string): Attachment[] | undefined {
+  if (sticker) return [{ kind: "sticker", url: sticker, label: "Sticker" }];
+  if (!list?.length) return undefined;
+  return list.map((a): Attachment => {
+    const mime = a.mime_type;
+    const base = { name: a.name, mime, size: a.size };
+    if (a.image_data?.url) return { ...base, kind: "image", url: a.image_data.url };
+    if (a.video_data?.url) return { ...base, kind: "video", url: a.video_data.url, label: "🎬 Video" };
+    if (mime?.startsWith("audio/")) return { ...base, kind: "audio", url: a.file_url, label: "🎤 Voice message" };
+    return { ...base, kind: "file", url: a.file_url, label: `📎 ${a.name ?? "File"}` };
+  });
+}
+
 const pageName = async (pageId?: string) => {
   const p = (await listPages()).find((x) => x.id === pageId);
   return p ? `Messenger · ${p.name}` : "Facebook Messenger";
 };
 
+/* ---------- webhook health ---------- */
+
+const VERIFIED_KEY = "messenger.webhook.verifiedAt";
+const EVENT_KEY = "messenger.webhook.lastEventAt";
+
+/** Meta verified the webhook URL (it does so when the callback URL is saved in the Meta app). */
+export async function noteWebhookVerified() {
+  await setMeta(VERIFIED_KEY, Date.now()).catch(() => {});
+}
+
+/** A signed call from Meta arrived. Written at most once a minute per instance (busy Pages send many). */
+export async function noteWebhookEvent() {
+  if (Date.now() - (g.__fbEventNoted ?? 0) < 60_000) return;
+  g.__fbEventNoted = Date.now();
+  await setMeta(EVENT_KEY, Date.now()).catch(() => {});
+}
+
 /* ---------- webhook verification ---------- */
 
+/**
+ * The token Meta must send when verifying the webhook: MESSENGER_VERIFY_TOKEN if set, else one made from
+ * AUTH_SECRET (shown to admins in Settings), so the webhook can be set up without inventing one.
+ */
+export function verifyToken(): string {
+  const set = cfg("MESSENGER_VERIFY_TOKEN");
+  if (set) return set;
+  const auth = process.env.AUTH_SECRET;
+  return auth ? crypto.createHmac("sha256", auth).update("messenger-verify-token").digest("base64url").slice(0, 32) : "";
+}
+
 export function verifySubscription(params: URLSearchParams): string | null {
-  const ok = params.get("hub.mode") === "subscribe" && params.get("hub.verify_token") === cfg("MESSENGER_VERIFY_TOKEN");
+  const expected = verifyToken();
+  const got = params.get("hub.verify_token") ?? "";
+  const ok = params.get("hub.mode") === "subscribe" && Boolean(expected) && got.length === expected.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(expected));
   return ok ? params.get("hub.challenge") : null;
 }
 
@@ -288,7 +410,13 @@ async function handleEvent(pageId: string, ev: FbMessaging) {
 export async function sendMessenger(psid: string, text: string, pageId?: string) {
   const token = await tokenFor(pageId);
   if (!token) throw new Error("Messenger is not connected. Use “Continue with Facebook” in Settings.");
-  const j = await gpost<{ message_id?: string }>("me/messages", token, { recipient: { id: psid }, messaging_type: "RESPONSE", message: { text } });
+  let j: { message_id?: string };
+  try {
+    j = await gpost<{ message_id?: string }>("me/messages", token, { recipient: { id: psid }, messaging_type: "RESPONSE", message: { text } });
+  } catch (e) {
+    await noteSendError(e, pageId);
+    throw e;
+  }
   if (!j.message_id) throw new Error("Facebook didn't accept the message.");
   return j.message_id;
 }
@@ -305,9 +433,14 @@ export async function sendMessengerFile(psid: string, f: OutgoingFile, pageId?: 
   form.set("messaging_type", "RESPONSE");
   form.set("message", JSON.stringify({ attachment: { type, payload: { is_reusable: false } } }));
   form.set("filedata", new Blob([new Uint8Array(f.data)], { type: f.mime }), f.name);
-  const r = await fetch(`${graph()}/me/messages?access_token=${encodeURIComponent(token)}`, { method: "POST", body: form });
-  const j = (await r.json()) as { message_id?: string; error?: { message: string } };
-  if (!r.ok || j.error || !j.message_id) throw new Error(`Facebook: ${j.error?.message ?? "didn't accept the file"}`);
+  let j: { message_id?: string };
+  try {
+    j = await answer<{ message_id?: string }>(await fetch(`${graph()}/me/messages?access_token=${encodeURIComponent(token)}`, { method: "POST", body: form }));
+  } catch (e) {
+    await noteSendError(e, pageId);
+    throw e;
+  }
+  if (!j.message_id) throw new Error("Facebook didn't accept the file.");
   return j.message_id;
 }
 
@@ -318,17 +451,37 @@ export async function markSeenMessenger(psid: string, pageId?: string) {
 
 /* ---------- status ---------- */
 
-const g = globalThis as unknown as { __fbStatus?: { at: number; s: PlatformStatus } };
+const g = globalThis as unknown as { __fbStatus?: { at: number; s: PlatformStatus }; __fbEventNoted?: number };
 
 /** Forget the cached status, e.g. after the app credentials change. */
 export function resetMessengerStatus() {
   g.__fbStatus = undefined;
 }
 
-export async function messengerStatus(): Promise<PlatformStatus & { oauthAvailable: boolean; pages: { id: string; name: string; picture?: string }[] }> {
-  const pages = (await listPages()).map(({ id, name, picture }) => ({ id, name, picture }));
-  const extra = { oauthAvailable: oauthAvailable(), pages };
-  if (pages.length) return { configured: true, connected: true, account: pages.map((p) => p.name).join(", "), mode: "Facebook Login", ...extra };
+/** admin: include the verify token (to paste into the Meta app). */
+export async function messengerStatus(admin = false): Promise<PlatformStatus & { oauthAvailable: boolean; pages: FacebookPageInfo[]; setup: MessengerSetup }> {
+  const [stored, verifiedAt, lastEventAt] = await Promise.all([listPages(), getMeta(VERIFIED_KEY), getMeta(EVENT_KEY)]);
+  const pages = stored.map(pageInfo);
+  const token = verifyToken();
+  const setup: MessengerSetup = {
+    app: oauthAvailable(),
+    verifyTokenSet: Boolean(token),
+    verifyToken: admin && token ? token : undefined,
+    verifiedAt: verifiedAt as number | undefined,
+    lastEventAt: lastEventAt as number | undefined,
+  };
+  const extra = { oauthAvailable: oauthAvailable(), pages, setup };
+  if (pages.length) {
+    const broken = pages.filter((p) => p.tokenError);
+    return {
+      configured: true,
+      connected: broken.length < pages.length,
+      account: pages.map((p) => p.name).join(", "),
+      mode: "Facebook Login",
+      error: broken.length ? `${broken.map((p) => p.name).join(", ")}: connect again with “Continue with Facebook”.` : undefined,
+      ...extra,
+    };
+  }
   if (!envToken()) return { configured: false, connected: false, ...extra };
   if (signatureRequired() && !appSecret()) {
     return { configured: true, connected: false, mode: "Page token", error: "Add the App secret (Admin → API apps) to receive messages: without it the webhook can't be checked.", ...extra };

@@ -263,7 +263,8 @@ export function Composer({
   const canSend = !busy && (Boolean(text.trim()) || Boolean(file));
 
   return (
-    <footer className="border-t border-line bg-white px-4 py-3">
+    <footer className="pb-safe border-t border-line bg-white px-2 pt-2 sm:px-4 sm:pt-3">
+      <div className="pb-2 sm:pb-3">
       {error && (
         <div role="alert" className="mb-2 flex items-start gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
           <span className="flex-1">{error}</span>
@@ -335,7 +336,8 @@ export function Composer({
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  // On touch screens Enter is a new line, like other chat apps; the send button sends.
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !window.matchMedia("(pointer: coarse)").matches) {
                     e.preventDefault();
                     void send();
                   }
@@ -361,10 +363,14 @@ export function Composer({
           </button>
         )}
       </div>
-      <p className="mt-1.5 px-1 text-[11px] text-muted">
+      <p className="mt-1.5 px-1 text-[11px] text-muted pointer-coarse:hidden">
         Enter to send · Shift+Enter for a new line · paste or drop a file to attach
         {platform === "messenger" && !demo && " · Messenger only allows replies within 24 h of the customer's last message"}
       </p>
+      {platform === "messenger" && !demo && (
+        <p className="mt-1.5 hidden px-1 text-[11px] text-muted pointer-coarse:block">Messenger only allows replies within 24 h of the customer&apos;s last message</p>
+      )}
+      </div>
     </footer>
   );
 }

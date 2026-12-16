@@ -9,6 +9,7 @@ import { markReadTelegramUser, sendTelegramUser, sendTelegramUserFile } from "./
 import { sendTelegram, sendTelegramFile } from "./platforms/telegram";
 import { saveUpload, type OutgoingFile } from "./uploads";
 import type { Conversation, Message } from "./types";
+import { accountOf } from "./tg-accounts";
 
 type WithClientId = Message & { clientId?: string };
 
@@ -82,11 +83,11 @@ export async function sendToConversation(
       externalId = `demo-${message.id}`;
       scheduleDemoReply(conv.id);
     } else if (file && conv.platform === "telegram") {
-      externalId = conv.source === "user" ? await sendTelegramUserFile(conv.externalId, file, text) : await sendTelegramFile(conv.externalId, file, text);
+      externalId = conv.source === "user" ? await sendTelegramUserFile(accountOf(conv), conv.externalId, file, text) : await sendTelegramFile(conv.externalId, file, text);
     } else if (file) {
       externalId = await sendMessengerFile(conv.externalId, file, conv.accountId);
     } else if (conv.platform === "telegram") {
-      externalId = conv.source === "user" ? await sendTelegramUser(conv.externalId, text) : await sendTelegram(conv.externalId, text);
+      externalId = conv.source === "user" ? await sendTelegramUser(accountOf(conv), conv.externalId, text) : await sendTelegram(conv.externalId, text);
     } else {
       externalId = await sendMessenger(conv.externalId, text, conv.accountId);
     }
@@ -114,7 +115,7 @@ export async function markRead(conversationId: string): Promise<Conversation | u
   // Also mark it read on the platform, so it doesn't stay unread in the native app.
   // after(): the browser needn't wait for that, but it must still finish on serverless.
   if (!conv.demo) {
-    if (conv.platform === "telegram" && conv.source === "user") after(() => markReadTelegramUser(conv.externalId));
+    if (conv.platform === "telegram" && conv.source === "user") after(() => markReadTelegramUser(accountOf(conv), conv.externalId));
     if (conv.platform === "messenger") after(() => markSeenMessenger(conv.externalId, conv.accountId).catch(() => {}));
   }
   // Only unread changes: a message arriving meanwhile keeps its lastText/lastAt.
