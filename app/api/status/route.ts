@@ -1,5 +1,7 @@
 import { requireUser } from "@/lib/auth";
 import { demoEnabled } from "@/lib/demo";
+import { deployEnvMessage, missingDeployEnv } from "@/lib/deploy-env";
+import { usingBlob } from "@/lib/files";
 import { messengerStatus } from "@/lib/platforms/messenger";
 import { telegramStatus } from "@/lib/platforms/telegram";
 import { telegramUserStatus } from "@/lib/platforms/telegram-user";
@@ -11,12 +13,18 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  const status: AppStatus = {
-    telegram: telegramStatus(),
-    telegramUser: telegramUserStatus(),
-    messenger: await messengerStatus(),
+  const [telegram, telegramUser, messenger] = await Promise.all([telegramStatus(), telegramUserStatus(), messengerStatus()]);
+  const missing = missingDeployEnv();
+  const status: AppStatus & { uploads: "blob" | "form"; setupError?: string } = {
+    telegram,
+    telegramUser,
+    messenger,
     demo: demoEnabled(),
     publicUrl: cfg("PUBLIC_URL") || undefined,
+    // "blob": the browser uploads files to Blob storage first (Vercel); "form": files go in the message form.
+    uploads: usingBlob() ? "blob" : "form",
+    // Vercel settings still missing (e.g. BLOB_READ_WRITE_TOKEN: sending files fails until it's set).
+    setupError: missing.length ? deployEnvMessage(missing) : undefined,
   };
   return Response.json(status);
 }

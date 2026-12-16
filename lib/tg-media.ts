@@ -1,116 +1,86 @@
-import fs from "node:fs/promises";
-import path from "node:path";
-import { downloadMessageMedia } from "./platforms/telegram-user";
+import { getJson, putFile } from "./files";
+import { downloadMessageMedia, TelegramBusyError } from "./platforms/telegram-user";
+import { getMeta, kvGet, kvSet, setMeta } from "./store";
 
 /*
- * Photos, videos, voice messages and files from your Telegram account, cached on disk as
- * data/media/tg/<peer>_<message> (+ .json with name and type), so each is downloaded from Telegram once.
- * Downloads are de-duplicated and at most two run at a time (each holds up to 50 MB in memory).
- * The cache is kept under MAX_CACHE bytes by deleting the least recently used files.
+ * Photos, videos, voice messages and files from your Telegram account, stored (lib/files.ts) as
+ * media/tg/<peer>_<message>, so each is downloaded from Telegram once. Its name and type are kept in
+ * the database (meta "tg.media.info:<key>"), not in a second stored file: on Vercel Blob that saves a
+ * write and a read per file, and Blob writes are the scarce kind of operation.
+ * A download needs the account's Telegram connection, which only one instance may hold at a time,
+ * so a request waits a little for it and otherwise answers "busy" (the player retries).
+ * Same-instance requests for the same file share one download.
  */
 
-export type MediaResult = { file: string; name: string; mime: string } | "missing" | "too-large" | "unavailable";
+export type MediaResult = { key: string; name: string; mime: string } | "missing" | "too-large" | "unavailable" | "busy";
 
-const DIR = path.join(process.cwd(), "data", "media", "tg");
-const MAX_PARALLEL = 2;
-/** How long one download may take once it has a slot. */
-const DEADLINE = 120_000;
-/** A timed-out Telegram call keeps running; its slot is held until it ends, but no longer than this. */
-const SLOT_CAP = 5 * 60_000;
-const MAX_CACHE = 1024 * 1024 * 1024;
+const NO = "tg.media.no:";
+const INFO = "tg.media.info:";
+/** How long "this message has no file" / "over 50 MB" is remembered, so players don't reconnect for it. */
+const NO_TTL = 10 * 60_000;
 
-interface MediaState {
-  inflight: Map<string, Promise<MediaResult>>;
-  running: number;
-  queue: (() => void)[];
-}
-const g = globalThis as unknown as { __tgMedia?: MediaState };
-const st: MediaState = (g.__tgMedia ??= { inflight: new Map(), running: 0, queue: [] });
-
-async function limited<T>(fn: () => Promise<T>): Promise<T> {
-  if (st.running >= MAX_PARALLEL) await new Promise<void>((resolve) => st.queue.push(resolve));
-  else st.running++;
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    clearTimeout(cap);
-    const next = st.queue.shift();
-    if (next) next();
-    else st.running--;
-  };
-  const cap = setTimeout(release, SLOT_CAP);
-  const raw = Promise.resolve().then(fn);
-  raw.then(release, release);
-  return raw;
-}
-
-function withDeadline<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("timed out")), ms);
-  });
-  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
-}
-
-async function cached(key: string): Promise<{ file: string; name: string; mime: string } | null> {
-  try {
-    const meta = JSON.parse(await fs.readFile(path.join(DIR, `${key}.json`), "utf8")) as { name: string; mime: string };
-    const file = path.join(DIR, key);
-    const now = new Date();
-    await fs.utimes(file, now, now); // "recently used", for the cache clean-up
-    return { file, name: meta.name, mime: meta.mime };
-  } catch {
-    return null;
-  }
-}
-
-/** Deletes the least recently used files until the cache is under MAX_CACHE. */
-async function prune() {
-  const files = await Promise.all(
-    (await fs.readdir(DIR)).filter((f) => !f.endsWith(".json")).map(async (f) => ({ f, s: await fs.stat(path.join(DIR, f)).catch(() => null) })),
-  );
-  const live = files.filter((x) => x.s).sort((a, b) => b.s!.mtimeMs - a.s!.mtimeMs);
-  let total = 0;
-  for (const { f, s } of live) {
-    total += s!.size;
-    if (total <= MAX_CACHE) continue;
-    await fs.unlink(path.join(DIR, f)).catch(() => {});
-    await fs.unlink(path.join(DIR, `${f}.json`)).catch(() => {});
-  }
-}
+const g = globalThis as unknown as { __tgMedia?: Map<string, Promise<MediaResult>> };
+const inflight = (g.__tgMedia ??= new Map());
 
 /** Callers must pass validated values: peer and id are integers. */
 export function telegramMedia(peer: string, id: number): Promise<MediaResult> {
-  const key = `${peer}_${id}`;
-  let p = st.inflight.get(key);
+  const key = `media/tg/${peer}_${id}`;
+  let p = inflight.get(key);
   if (!p) {
-    p = (async (): Promise<MediaResult> => {
-      const hit = await cached(key);
-      if (hit) return hit;
-      let m: Awaited<ReturnType<typeof downloadMessageMedia>>;
-      try {
-        m = await limited(() => withDeadline(downloadMessageMedia(peer, id), DEADLINE));
-      } catch (e) {
-        // Telegram's 400s (MSG_ID_INVALID, PEER_ID_INVALID, CHANNEL_PRIVATE…): there's nothing to get.
-        if ((e as { code?: unknown })?.code === 400) return "missing";
-        console.error("[telegram account] media download failed:", (e as { errorMessage?: string })?.errorMessage ?? (e as Error)?.message);
-        return "unavailable";
-      }
-      if (m === "too-large") return m;
-      if (!m) return "missing";
-      try {
-        await fs.mkdir(DIR, { recursive: true });
-        await fs.writeFile(path.join(DIR, key), m.data);
-        await fs.writeFile(path.join(DIR, `${key}.json`), JSON.stringify({ name: m.name, mime: m.mime }));
-        void prune().catch(() => {});
-        return { file: path.join(DIR, key), name: m.name, mime: m.mime };
-      } catch (e) {
-        console.error("[telegram account] couldn't cache media:", (e as Error).message);
-        return "unavailable";
-      }
-    })().finally(() => st.inflight.delete(key));
-    st.inflight.set(key, p);
+    p = fetchMedia(key, peer, id).finally(() => inflight.delete(key));
+    inflight.set(key, p);
   }
   return p;
+}
+
+type Info = { name: string; mime: string };
+
+/** Name and type of a stored file, or null when it isn't stored (yet). */
+async function storedInfo(key: string): Promise<Info | null> {
+  const raw = await getMeta(INFO + key);
+  if (typeof raw === "string") {
+    try {
+      const info = JSON.parse(raw) as Info;
+      if (info?.name && info?.mime) return info;
+    } catch {
+      /* unreadable: download again */
+    }
+  }
+  // Files stored before the info moved to the database have it in a .json next to them.
+  return getJson<Info>(`${key}.json`).catch(() => null);
+}
+
+async function fetchMedia(key: string, peer: string, id: number): Promise<MediaResult> {
+  const info = await storedInfo(key);
+  if (info) return { key, name: info.name, mime: info.mime };
+  const no = await kvGet<"missing" | "too-large">(NO + key);
+  if (no) return no;
+
+  let m: Awaited<ReturnType<typeof downloadMessageMedia>>;
+  try {
+    m = await downloadMessageMedia(peer, id);
+  } catch (e) {
+    if (e instanceof TelegramBusyError) return "busy";
+    // Telegram's 400s (MSG_ID_INVALID, PEER_ID_INVALID, CHANNEL_PRIVATE…): there's nothing to get.
+    if ((e as { code?: unknown })?.code === 400) {
+      await kvSet(NO + key, "missing", NO_TTL);
+      return "missing";
+    }
+    console.error("[telegram account] media download failed:", (e as { errorMessage?: string })?.errorMessage ?? (e as Error)?.message);
+    return "unavailable";
+  }
+  if (m === "too-large" || !m) {
+    const r = m || "missing";
+    await kvSet(NO + key, r, NO_TTL);
+    return r;
+  }
+  try {
+    // The file first: stored info means the file is complete.
+    await putFile(key, m.data, m.mime);
+    await setMeta(INFO + key, JSON.stringify({ name: m.name, mime: m.mime }));
+    return { key, name: m.name, mime: m.mime };
+  } catch (e) {
+    console.error("[telegram account] couldn't store media:", (e as Error).message);
+    return "unavailable";
+  }
 }

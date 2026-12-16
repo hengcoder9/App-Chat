@@ -1,7 +1,9 @@
 import { requireAdmin } from "@/lib/auth";
-import { telegramOwner, telegramProfile } from "@/lib/platforms/telegram-user";
+import { TelegramBusyError, telegramOwner, telegramProfile } from "@/lib/platforms/telegram-user";
 
 export const dynamic = "force-dynamic";
+// Waits up to 15 s for the account, connects (≤20 s), reads (≤35 s) and disconnects (≤8 s).
+export const maxDuration = 120;
 
 /**
  * Reads name, bio and photo from the connected Telegram account, so the profile form can be
@@ -11,7 +13,7 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const auth = await requireAdmin();
   if (auth instanceof Response) return auth;
-  const owner = telegramOwner();
+  const owner = await telegramOwner();
   if (owner && owner !== auth.id) return Response.json({ error: "The connected Telegram account belongs to another admin." }, { status: 403 });
   try {
     const p = await telegramProfile();
@@ -23,6 +25,7 @@ export async function GET() {
       photo: p.photo ? `data:image/jpeg;base64,${p.photo.toString("base64")}` : null,
     });
   } catch (e) {
+    if (e instanceof TelegramBusyError) return Response.json({ error: e.message }, { status: 503 });
     console.error("[profile] reading Telegram profile failed:", e);
     return Response.json({ error: "Couldn't read your Telegram profile. Try again." }, { status: 502 });
   }

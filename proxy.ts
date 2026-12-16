@@ -7,7 +7,15 @@ import { SESSION_COOKIE, verifySessionToken } from "./lib/session";
  * whether it was revoked by a password change.
  */
 export function proxy(req: NextRequest) {
-  if (verifySessionToken(req.cookies.get(SESSION_COOKIE)?.value)) return NextResponse.next();
+  let signedIn: boolean;
+  try {
+    signedIn = Boolean(verifySessionToken(req.cookies.get(SESSION_COOKIE)?.value));
+  } catch (e) {
+    // AUTH_SECRET missing: pages go to /login, which says what to set; APIs get the reason.
+    if (req.nextUrl.pathname.startsWith("/api/")) return NextResponse.json({ error: (e as Error).message }, { status: 500 });
+    return NextResponse.redirect(new URL("/login", req.url));
+  }
+  if (signedIn) return NextResponse.next();
   if (req.nextUrl.pathname.startsWith("/api/")) {
     return NextResponse.json({ error: "Not signed in" }, { status: 401 });
   }
@@ -16,5 +24,8 @@ export function proxy(req: NextRequest) {
 
 export const config = {
   // Everything except: login page, auth + webhook APIs, Next internals and static files.
-  matcher: ["/((?!login|api/auth/|api/webhooks/|_next/static|_next/image|favicon.ico|.*\\.(?:png|jpg|jpeg|gif|svg|webp|ico)$).*)"],
+  // /api/updates and /api/status are polled by every open inbox; they check the session themselves
+  // (requireUser), so skipping the proxy there halves those serverless calls.
+  // /api/uploads (Blob upload tokens) stays behind the cookie: only the signed-in browser calls it.
+  matcher: ["/((?!login|api/auth/|api/webhooks/|api/updates|api/status|_next/static|_next/image|favicon.ico|.*\\.(?:png|jpg|jpeg|gif|svg|webp|ico)$).*)"],
 };

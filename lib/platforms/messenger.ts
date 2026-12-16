@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
+import { after } from "next/server";
 import { publish } from "../events";
 import { ingest } from "../ingest";
 import { seal, unseal } from "../secure";
-import { deleteConversation, getConversation, getMeta, listConversations, setMeta } from "../store";
+import { deleteConversation, getConversation, getMeta, isTransientError, listConversations, setMeta } from "../store";
 import type { Attachment, FacebookPage, PlatformStatus } from "../types";
 import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg } from "../config";
@@ -27,26 +28,26 @@ export const oauthAvailable = () => Boolean(appId() && appSecret());
 
 const PAGES_KEY = "messenger.pages";
 
-export function listPages(): FacebookPage[] {
+export async function listPages(): Promise<FacebookPage[]> {
   try {
-    return JSON.parse((getMeta(PAGES_KEY) as string) || "[]") as FacebookPage[];
+    return JSON.parse(((await getMeta(PAGES_KEY)) as string) || "[]") as FacebookPage[];
   } catch {
     return [];
   }
 }
 
-function savePages(pages: FacebookPage[]) {
-  setMeta(PAGES_KEY, JSON.stringify(pages));
+async function savePages(pages: FacebookPage[]) {
+  await setMeta(PAGES_KEY, JSON.stringify(pages));
 }
 
 /** Token for a Page: a Page connected with Facebook Login, else MESSENGER_PAGE_ACCESS_TOKEN. */
-function tokenFor(pageId?: string): string {
-  const pages = listPages();
+async function tokenFor(pageId?: string): Promise<string> {
+  const pages = await listPages();
   const page = (pageId && pages.find((p) => p.id === pageId)) || (!envToken() ? pages[0] : undefined);
   return (page && unseal(page.token)) || envToken();
 }
 
-export const messengerConfigured = () => Boolean(envToken() || listPages().length);
+export const messengerConfigured = async () => Boolean(envToken() || (await listPages()).length);
 
 async function gget<T>(path: string, params: Record<string, string>): Promise<T> {
   const r = await fetch(`${graph()}/${path}?${new URLSearchParams(params)}`);
@@ -75,7 +76,10 @@ export function facebookLoginUrl(redirectUri: string, state: string) {
   return `https://www.facebook.com/${GRAPH_VERSION()}/dialog/oauth?${q}`;
 }
 
-/** Exchanges the OAuth code, stores every Page the person picked, and subscribes them to webhooks. */
+/**
+ * Exchanges the OAuth code, stores every Page the person picked, and subscribes them to webhooks.
+ * Their recent chats are imported after the response (after()), so call it while handling a request.
+ */
 export async function completeFacebookLogin(code: string, redirectUri: string): Promise<FacebookPage[]> {
   const short = await gget<{ access_token: string }>("oauth/access_token", {
     client_id: appId(),
@@ -97,7 +101,7 @@ export async function completeFacebookLogin(code: string, redirectUri: string): 
   });
   if (!accounts.data.length) throw new Error("No Facebook Pages were shared. Pick at least one Page in the Facebook dialog.");
 
-  const pages = listPages().filter((p) => !accounts.data.some((a) => a.id === p.id));
+  const pages = (await listPages()).filter((p) => !accounts.data.some((a) => a.id === p.id));
   const added: FacebookPage[] = [];
   for (const a of accounts.data) {
     await gpost(`${a.id}/subscribed_apps`, a.access_token, { subscribed_fields: ["messages", "message_echoes", "messaging_postbacks"] }).catch((e) =>
@@ -107,26 +111,28 @@ export async function completeFacebookLogin(code: string, redirectUri: string): 
     pages.push(page);
     added.push(page);
   }
-  savePages(pages);
+  await savePages(pages);
   g.__fbStatus = undefined;
-  for (const p of added) void importConversations(p.id).catch((e) => console.error(`[messenger] import ${p.name} failed:`, (e as Error).message));
+  after(async () => {
+    for (const p of added) await importConversations(p.id).catch((e) => console.error(`[messenger] import ${p.name} failed:`, (e as Error).message));
+  });
   return added;
 }
 
 export async function disconnectPage(pageId: string) {
-  const page = listPages().find((p) => p.id === pageId);
+  const page = (await listPages()).find((p) => p.id === pageId);
   if (!page) return;
   const token = unseal(page.token);
   if (token) await gpost(`${pageId}/subscribed_apps`, token, {}, "DELETE").catch(() => {});
-  savePages(listPages().filter((p) => p.id !== pageId));
-  for (const c of listConversations()) if (c.platform === "messenger" && c.accountId === pageId) deleteConversation(c.id);
+  await savePages((await listPages()).filter((p) => p.id !== pageId));
+  for (const c of await listConversations()) if (c.platform === "messenger" && c.accountId === pageId) await deleteConversation(c.id);
   g.__fbStatus = undefined;
-  publish({ type: "reset" });
+  await publish({ type: "reset" });
 }
 
 /** Imports the Page's 25 most recent Messenger conversations (last 20 messages each). */
 async function importConversations(pageId: string) {
-  const token = tokenFor(pageId);
+  const token = await tokenFor(pageId);
   type Msg = { id: string; message?: string; created_time: string; from?: { id: string; name?: string } };
   const res = await gget<{ data: { participants?: { data: { id: string; name?: string }[] }; messages?: { data: Msg[] } }[] }>(`${pageId}/conversations`, {
     platform: "messenger",
@@ -138,13 +144,14 @@ async function importConversations(pageId: string) {
     const person = conv.participants?.data.find((p) => p.id !== pageId);
     if (!person) continue;
     const p = await profile(person.id, pageId, person.name);
+    const subtitle = await pageName(pageId);
     for (const m of [...(conv.messages?.data ?? [])].reverse()) {
-      ingest({
+      await ingest({
         platform: "messenger",
         chatId: person.id,
         accountId: pageId,
         title: p.name,
-        subtitle: pageName(pageId),
+        subtitle,
         avatarUrl: p.pic,
         messageId: m.id,
         direction: m.from?.id === pageId ? "out" : "in",
@@ -157,8 +164,8 @@ async function importConversations(pageId: string) {
   }
 }
 
-const pageName = (pageId?: string) => {
-  const p = listPages().find((x) => x.id === pageId);
+const pageName = async (pageId?: string) => {
+  const p = (await listPages()).find((x) => x.id === pageId);
   return p ? `Messenger · ${p.name}` : "Facebook Messenger";
 };
 
@@ -169,9 +176,13 @@ export function verifySubscription(params: URLSearchParams): string | null {
   return ok ? params.get("hub.challenge") : null;
 }
 
+/** On Vercel the webhook URL is public, so unsigned calls are never accepted there. */
+const signatureRequired = () => Boolean(process.env.VERCEL);
+
 export function verifySignature(rawBody: string, header: string | null): boolean {
   const secret = appSecret();
-  if (!secret) return true; // not configured: accept (dev only, set it in production)
+  // Without the App secret nothing can be checked: accepted only on one machine (local testing).
+  if (!secret) return !signatureRequired();
   if (!header?.startsWith("sha256=")) return false;
   const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
   const a = Buffer.from(header.slice(7), "hex");
@@ -195,7 +206,7 @@ const profileCache = new Map<string, { name: string; pic?: string }>();
 
 async function profile(psid: string, pageId?: string, knownName?: string) {
   if (profileCache.has(psid)) return profileCache.get(psid)!;
-  const known = getConversation(`messenger:${psid}`);
+  const known = await getConversation(`messenger:${psid}`);
   if (known && known.title !== "Messenger user") {
     const p = { name: known.title, pic: known.avatarUrl };
     profileCache.set(psid, p);
@@ -204,7 +215,7 @@ async function profile(psid: string, pageId?: string, knownName?: string) {
   try {
     const j = await gget<{ first_name?: string; last_name?: string; name?: string; profile_pic?: string }>(psid, {
       fields: "first_name,last_name,profile_pic",
-      access_token: tokenFor(pageId),
+      access_token: await tokenFor(pageId),
     });
     const p = { name: [j.first_name, j.last_name].filter(Boolean).join(" ") || knownName || "Messenger user", pic: j.profile_pic };
     profileCache.set(psid, p);
@@ -228,38 +239,54 @@ function attachmentsOf(list?: FbAttachment[], stickerId?: number): Attachment[] 
   });
 }
 
+/**
+ * Stores every message in a webhook call. One bad event doesn't stop the others; if any failed for a
+ * temporary reason (database, network), that error is thrown after the rest are stored, so the route
+ * answers 5xx and Meta sends the call again (events already stored are dropped as duplicates).
+ */
 export async function handleMessengerWebhook(body: FbWebhook) {
-  if (body.object !== "page") return;
-  for (const entry of body.entry ?? []) {
-    const pageId = entry.id;
-    for (const ev of entry.messaging ?? []) {
-      const msg = ev.message;
-      if (!msg && !ev.postback) continue;
-      // Echo = message the Page sent (from here, or from Meta Business Suite / the Page inbox).
-      const echo = Boolean(msg?.is_echo);
-      const psid = echo ? ev.recipient.id : ev.sender.id;
-      const p = await profile(psid, pageId);
-      ingest({
-        platform: "messenger",
-        chatId: psid,
-        accountId: pageId,
-        title: p.name,
-        subtitle: pageName(pageId),
-        avatarUrl: p.pic,
-        messageId: msg?.mid ?? ev.postback?.mid ?? `${psid}-${ev.timestamp}`,
-        direction: echo ? "out" : "in",
-        text: msg?.text ?? (ev.postback ? `▶ ${ev.postback.title}` : ""),
-        attachments: attachmentsOf(msg?.attachments, msg?.sticker_id),
-        at: ev.timestamp,
-      });
+  if (body?.object !== "page") return;
+  let retry: unknown;
+  for (const entry of Array.isArray(body.entry) ? body.entry : []) {
+    for (const ev of Array.isArray(entry?.messaging) ? entry.messaging : []) {
+      try {
+        await handleEvent(entry.id, ev);
+      } catch (e) {
+        console.error("[messenger webhook] event failed:", e);
+        if (isTransientError(e)) retry ??= e;
+      }
     }
   }
+  if (retry) throw retry;
+}
+
+async function handleEvent(pageId: string, ev: FbMessaging) {
+  const msg = ev.message;
+  if (!msg && !ev.postback) return;
+  // Echo = message the Page sent (from here, or from Meta Business Suite / the Page inbox).
+  const echo = Boolean(msg?.is_echo);
+  const psid = echo ? ev.recipient?.id : ev.sender?.id;
+  if (!psid) return;
+  const p = await profile(psid, pageId);
+  await ingest({
+    platform: "messenger",
+    chatId: psid,
+    accountId: pageId,
+    title: p.name,
+    subtitle: await pageName(pageId),
+    avatarUrl: p.pic,
+    messageId: msg?.mid ?? ev.postback?.mid ?? `${psid}-${ev.timestamp}`,
+    direction: echo ? "out" : "in",
+    text: msg?.text ?? (ev.postback ? `▶ ${ev.postback.title}` : ""),
+    attachments: attachmentsOf(msg?.attachments, msg?.sticker_id),
+    at: ev.timestamp,
+  });
 }
 
 /* ---------- outgoing ---------- */
 
 export async function sendMessenger(psid: string, text: string, pageId?: string) {
-  const token = tokenFor(pageId);
+  const token = await tokenFor(pageId);
   if (!token) throw new Error("Messenger is not connected. Use “Continue with Facebook” in Settings.");
   const j = await gpost<{ message_id?: string }>("me/messages", token, { recipient: { id: psid }, messaging_type: "RESPONSE", message: { text } });
   if (!j.message_id) throw new Error("Facebook didn't accept the message.");
@@ -268,7 +295,7 @@ export async function sendMessenger(psid: string, text: string, pageId?: string)
 
 /** Sends a photo, audio, video or file to a Messenger chat (Facebook limit: 25 MB). */
 export async function sendMessengerFile(psid: string, f: OutgoingFile, pageId?: string) {
-  const token = tokenFor(pageId);
+  const token = await tokenFor(pageId);
   if (!token) throw new Error("Messenger is not connected. Use “Continue with Facebook” in Settings.");
   if (f.data.length > 25 * 1024 * 1024) throw new Error("Messenger can send files up to 25 MB.");
   const kind = attachmentKind(f);
@@ -285,7 +312,7 @@ export async function sendMessengerFile(psid: string, f: OutgoingFile, pageId?: 
 }
 
 export async function markSeenMessenger(psid: string, pageId?: string) {
-  const token = tokenFor(pageId);
+  const token = await tokenFor(pageId);
   if (token) await gpost("me/messages", token, { recipient: { id: psid }, sender_action: "mark_seen" }).catch(() => {});
 }
 
@@ -299,10 +326,13 @@ export function resetMessengerStatus() {
 }
 
 export async function messengerStatus(): Promise<PlatformStatus & { oauthAvailable: boolean; pages: { id: string; name: string; picture?: string }[] }> {
-  const pages = listPages().map(({ id, name, picture }) => ({ id, name, picture }));
+  const pages = (await listPages()).map(({ id, name, picture }) => ({ id, name, picture }));
   const extra = { oauthAvailable: oauthAvailable(), pages };
   if (pages.length) return { configured: true, connected: true, account: pages.map((p) => p.name).join(", "), mode: "Facebook Login", ...extra };
   if (!envToken()) return { configured: false, connected: false, ...extra };
+  if (signatureRequired() && !appSecret()) {
+    return { configured: true, connected: false, mode: "Page token", error: "Add the App secret (Admin → API apps) to receive messages: without it the webhook can't be checked.", ...extra };
+  }
   if (!g.__fbStatus || Date.now() - g.__fbStatus.at > 60_000) {
     let s: PlatformStatus;
     try {

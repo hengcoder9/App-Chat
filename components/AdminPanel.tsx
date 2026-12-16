@@ -5,6 +5,40 @@ import { useCallback, useEffect, useState } from "react";
 import type { SessionUser } from "@/lib/types";
 import { Icon, MessengerIcon, TelegramIcon, paths } from "./icons";
 import { UserAvatar } from "./UserAvatar";
+import { useBlockFileDrop } from "./useBlockFileDrop";
+
+/**
+ * GETs a JSON list for the admin page. Throws a plain-English message when the answer isn't one
+ * (an { error } from the server, or a platform error page), so it is never put in place of the list.
+ */
+async function getList<T>(url: string): Promise<T[]> {
+  let r: Response;
+  try {
+    r = await fetch(url, { cache: "no-store" });
+  } catch {
+    throw new Error("Couldn't reach the server. Check your connection.");
+  }
+  if (r.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Your session has ended. Sign in again.");
+  }
+  const j = (await r.json().catch(() => null)) as unknown;
+  if (r.ok && Array.isArray(j)) return j as T[];
+  if (r.status === 403) throw new Error("Only admins can see this.");
+  throw new Error((j as { error?: string } | null)?.error ?? `Couldn't load this (${r.status}).`);
+}
+
+/** Sends a request and reads its JSON answer; a non-JSON answer (platform error page) becomes { error }. */
+async function callJson(url: string, init: RequestInit): Promise<{ ok: boolean; status: number; j: Record<string, unknown> & { error?: string } }> {
+  try {
+    const r = await fetch(url, init);
+    if (r.status === 401) window.location.href = "/login";
+    const j = (await r.json().catch(() => null)) as (Record<string, unknown> & { error?: string }) | null;
+    return { ok: r.ok && j !== null, status: r.status, j: j ?? { error: r.status === 504 ? "The server took too long to answer. Try again." : `Failed (${r.status}).` } };
+  } catch {
+    return { ok: false, status: 0, j: { error: "Couldn't reach the server. Check your connection." } };
+  }
+}
 
 interface Setting {
   key: string;
@@ -32,6 +66,7 @@ const input = "w-full rounded-lg border border-line bg-white px-3 py-2 text-sm o
 
 export default function AdminPanel({ me }: { me: SessionUser }) {
   const [tab, setTab] = useState<"apps" | "users">("apps");
+  useBlockFileDrop();
   return (
     <div className="min-h-dvh">
       <header className="sticky top-0 z-10 border-b border-line bg-white/90 backdrop-blur">
@@ -55,10 +90,18 @@ export default function AdminPanel({ me }: { me: SessionUser }) {
 
 function ApiApps() {
   const [settings, setSettings] = useState<Setting[] | null>(null);
-  const load = useCallback(async () => setSettings(await fetch("/api/admin/settings").then((r) => r.json())), []);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    setLoadError(null);
+    try {
+      setSettings(await getList<Setting>("/api/admin/settings"));
+    } catch (e) {
+      setLoadError((e as Error).message);
+    }
+  }, []);
   useEffect(() => void load(), [load]);
 
-  if (!settings) return <p className="text-sm text-muted">Loading…</p>;
+  if (!settings) return <LoadState error={loadError} onRetry={() => void load()} />;
   return (
     <div className="space-y-5">
       <p className="text-sm text-muted">
@@ -83,28 +126,34 @@ function GroupCard({ group, settings, onSaved }: { group: (typeof GROUPS)[number
   async function send(changes: Record<string, string | null>) {
     setBusy("save");
     setMsg(null);
-    const r = await fetch("/api/admin/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ changes }) });
-    const j = await r.json();
-    setBusy(null);
-    if (!r.ok) {
-      setErrors(j.errors ?? {});
-      setMsg({ ok: false, text: j.error ?? "Some values are not valid." });
-      return false;
+    try {
+      const { ok, j } = await callJson("/api/admin/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ changes }) });
+      // The answer to a save is the full settings list; anything else is an error.
+      if (!ok || !Array.isArray(j)) {
+        setErrors((j.errors as Record<string, string> | undefined) ?? {});
+        setMsg({ ok: false, text: j.error ?? "Some values are not valid." });
+        return false;
+      }
+      setErrors({});
+      setDraft({});
+      onSaved(j as unknown as Setting[]);
+      setMsg({ ok: true, text: "Saved. Changes apply right away." });
+      return true;
+    } finally {
+      setBusy(null);
     }
-    setErrors({});
-    setDraft({});
-    onSaved(j);
-    setMsg({ ok: true, text: "Saved. Changes apply right away." });
-    return true;
   }
 
   async function test() {
     if (!group.test) return;
     if (dirty && !(await send(draft))) return;
     setBusy("test");
-    const r = await fetch("/api/admin/test", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: group.test }) });
-    setMsg(await r.json().then((j) => ({ ok: j.ok, text: j.message ?? j.error })));
-    setBusy(null);
+    try {
+      const { j } = await callJson("/api/admin/test", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: group.test }) });
+      setMsg({ ok: j.ok === true, text: String(j.message ?? j.error ?? "No answer from the test.") });
+    } finally {
+      setBusy(null);
+    }
   }
 
   return (
@@ -180,16 +229,24 @@ function Users() {
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ name: "", email: "", password: "", role: "member" });
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const load = useCallback(async () => setUsers(await fetch("/api/admin/users").then((r) => r.json())), []);
+  const load = useCallback(async () => {
+    setLoadError(null);
+    try {
+      setUsers(await getList<AdminUser>("/api/admin/users"));
+    } catch (e) {
+      setLoadError((e as Error).message);
+    }
+  }, []);
   useEffect(() => void load(), [load]);
 
   async function call(url: string, method: string, body?: object, ok?: string) {
     setMsg(null);
-    const r = await fetch(url, { method, headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      setMsg({ ok: false, text: j.error ?? "Failed" });
+    const r = await callJson(url, { method, headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    // Some answers have no body; only the status matters then.
+    if (!r.ok && !(r.status >= 200 && r.status < 300)) {
+      setMsg({ ok: false, text: r.j.error ?? "Failed" });
       return false;
     }
     if (ok) setMsg({ ok: true, text: ok });
@@ -214,7 +271,7 @@ function Users() {
     if (confirm(`Delete ${u.email}? They won't be able to sign in any more. Chats are not affected.`)) await call(`/api/admin/users/${u.id}`, "DELETE", undefined, `Deleted ${u.email}.`);
   }
 
-  if (!users) return <p className="text-sm text-muted">Loading…</p>;
+  if (!users) return <LoadState error={loadError} onRetry={() => void load()} />;
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
@@ -268,5 +325,16 @@ function Users() {
         ))}
       </ul>
     </div>
+  );
+}
+
+/** "Loading…", or why the list couldn't load with a way to try again. */
+function LoadState({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+  if (!error) return <p className="text-sm text-muted">Loading…</p>;
+  return (
+    <p className="flex flex-wrap items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">
+      {error}
+      <button onClick={onRetry} className="font-medium underline underline-offset-2">Try again</button>
+    </p>
   );
 }

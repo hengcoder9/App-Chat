@@ -1,6 +1,10 @@
 import { requireUser } from "@/lib/auth";
+import { serveStored } from "@/lib/files";
 import { telegramMedia } from "@/lib/tg-media";
-import { serveFile } from "@/lib/uploads";
+
+// A first view downloads the file from Telegram (up to 50 MB) and stores it before serving it:
+// up to ~150 s for Telegram (see downloadMessageMedia) plus the upload to storage.
+export const maxDuration = 300;
 
 /** A photo, video, voice message or file from your Telegram account (only for signed-in users of this app). */
 export async function GET(req: Request) {
@@ -13,6 +17,7 @@ export async function GET(req: Request) {
   const m = await telegramMedia(peer, id);
   if (m === "too-large") return new Response("This file is over 50 MB. Open it in Telegram.", { status: 413 });
   if (m === "missing") return new Response("Not found", { status: 404 });
-  if (m === "unavailable") return new Response("Telegram is busy. Try again shortly.", { status: 503, headers: { "retry-after": "30", "cache-control": "no-store" } });
-  return serveFile(req, m.file, m.mime, m.name);
+  if (m === "busy") return new Response("Telegram is busy. Try again in a few seconds.", { status: 503, headers: { "retry-after": "5", "cache-control": "no-store" } });
+  if (m === "unavailable") return new Response("Couldn't get this file from Telegram right now. Try again shortly.", { status: 503, headers: { "retry-after": "30", "cache-control": "no-store" } });
+  return serveStored(req, m.key, m.mime, m.name);
 }

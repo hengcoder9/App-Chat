@@ -1,12 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { upload } from "@vercel/blob/client";
 import type { AppStatus, Conversation, InboxEvent, Message, Platform, SessionUser } from "@/lib/types";
 import { Icon, PlatformIcon, paths, platformBg, platformName, platformText } from "./icons";
 import { SettingsPanel } from "./SettingsPanel";
 import { UserAvatar } from "./UserAvatar";
 import { AttachmentView } from "./Attachments";
 import { Composer, type Outgoing } from "./Composer";
+import { useBlockFileDrop } from "./useBlockFileDrop";
 
 type Filter = "all" | Platform;
 
@@ -72,6 +74,91 @@ async function api(input: string, init?: RequestInit) {
   return r;
 }
 
+/** The stream can't report a 401 itself (nor can a Blob upload); check whether the session is still valid. */
+function checkSession() {
+  void fetch("/api/auth/session")
+    .then((r) => r.json())
+    .then((s: { user: SessionUser | null }) => {
+      if (!s.user) window.location.href = "/login";
+    })
+    .catch(() => {});
+}
+
+/** /api/status, plus how this server takes files: straight to Blob storage, or inside the message form. */
+type Status = AppStatus & { uploads?: "blob" | "form" };
+
+/** What GET /api/updates answers. `reset`: we fell too far behind, so reload everything. */
+type Updates = { cursor: number; reset?: boolean; events?: InboxEvent[] };
+
+/** What a successful send answers. */
+type Sent = { message?: Message; conversation?: Conversation };
+/** uncertain: the request may have reached the server (no answer, or a 5xx), so the message may exist. */
+type SendResult = Sent | { error: string; uncertain?: boolean };
+
+/** A saved message may carry the placeholder id we sent along with it. */
+type WithClientId = Message & { clientId?: string };
+
+const UNCONFIRMED_TEXT = "The server didn't confirm this message. If it went through, it will show here in a moment; if not, send it again.";
+const UNCONFIRMED_FILE = "The server didn't confirm the file. Check the chat before sending it again: it may have gone through.";
+
+/**
+ * How often open inboxes ask for changes: often while looked at, rarely in a background tab.
+ * Every poll is a serverless call (and may trigger a Telegram sync), so not more often than needed.
+ */
+const POLL_VISIBLE_MS = 5000;
+const POLL_HIDDEN_MS = 60_000;
+const POLL_MAX_MS = 60_000;
+/** Bigger files go up to Blob storage in parts (faster, and a failed part is retried on its own). */
+const MULTIPART_BYTES = 10 * 1024 * 1024;
+
+/** Placeholder ids of text bubbles shown before the server has saved the message. */
+const isLocal = (m: Message) => m.id.startsWith("local:");
+
+/** Puts a message into a chat's list: replaces it by id, or adds it (in place of our own placeholder, if it is one). */
+function mergeMessage(list: Message[], m: Message): Message[] {
+  const i = list.findIndex((x) => x.id === m.id);
+  if (i >= 0) {
+    // A "sending" copy that arrives late must not undo the result we already have.
+    if (m.status === "sending" && list[i].status && list[i].status !== "sending") return list;
+    return list.map((x, j) => (j === i ? m : x));
+  }
+  if (m.direction === "out" && !m.attachments?.length) {
+    // Our own text, saved by the server: it takes its placeholder's place (by the id we sent, else by text).
+    const cid = (m as WithClientId).clientId;
+    let local = cid ? list.findIndex((x) => x.id === cid) : -1;
+    if (local < 0) local = list.findIndex((x) => isLocal(x) && x.text === m.text);
+    if (local >= 0) return list.map((x, j) => (j === local ? m : x));
+  }
+  return [...list, m];
+}
+
+/** A file name that is safe in a storage path (the original name is sent along separately). */
+function storageName(name: string) {
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot + 1).replace(/[^a-z0-9]/gi, "").slice(0, 10) : "";
+  const base = (dot > 0 ? name.slice(0, dot) : name).replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "file";
+  return ext ? `${base}.${ext}` : base;
+}
+
+/** POSTs JSON; resolves to the answer, or an error message (marked uncertain when it may have arrived). */
+async function postJson(url: string, body: unknown): Promise<SendResult> {
+  // Offline: nothing can have reached the server, so it's safe to give the text back.
+  if (!navigator.onLine) return { error: "You're offline. Check your connection and try again." };
+  let r: Response;
+  try {
+    r = await api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  } catch (e) {
+    if ((e as Error).message === "Not signed in") return { error: "Your session has ended. Sign in again." };
+    // The connection dropped: the request may still have been handled.
+    return { error: "No answer from the server.", uncertain: true };
+  }
+  const data = (await r.json().catch(() => null)) as (Sent & { error?: string }) | null;
+  if (r.ok) return data ?? { error: "The server's answer was cut off.", uncertain: true };
+  // 5xx (including a platform timeout): the work may have been done before it failed.
+  if (r.status >= 500) return { error: data?.error ?? `Server error (${r.status}).`, uncertain: true };
+  return { error: data?.error ?? `Couldn't send (${r.status}).` };
+}
+
 export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   const [user, setUser] = useState(initialUser);
   const [conversations, setConversations] = useState<Record<string, Conversation>>({});
@@ -79,26 +166,79 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  const [status, setStatus] = useState<AppStatus | null>(null);
+  const [status, setStatus] = useState<Status | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [live, setLive] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
   const activeRef = useRef<string | null>(null);
   activeRef.current = activeId;
+  /** A "reset" event asked for a full reload; the poll loop does it (and retries it if it fails). */
+  const needsReloadRef = useRef(false);
+  useBlockFileDrop();
 
   const loadConversations = useCallback(async () => {
-    const list = (await api("/api/conversations").then((r) => r.json())) as Conversation[];
+    const r = await api("/api/conversations");
+    if (!r.ok) throw new Error(`Couldn't load chats (${r.status})`);
+    const list = (await r.json()) as Conversation[];
     setConversations(Object.fromEntries(list.map((c) => [c.id, c])));
   }, []);
 
   const loadStatus = useCallback(async () => {
-    setStatus(await api("/api/status").then((r) => r.json()));
+    const s = (await api("/api/status").then((r) => r.json())) as Status;
+    setStatus(s);
+    return s;
+  }, []);
+
+  const loadMessages = useCallback(async (id: string) => {
+    const r = await api(`/api/conversations/${encodeURIComponent(id)}/messages`);
+    if (!r.ok) return;
+    const list = (await r.json()) as Message[];
+    // Keep our placeholders (sending, or not confirmed) unless the server's list already has them.
+    const savedFor = (l: Message) =>
+      list.some((m) => (m as WithClientId).clientId === l.id || (m.direction === "out" && !m.attachments?.length && m.text === l.text && Math.abs(m.at - l.at) < 10 * 60_000));
+    setMessages((s) => ({ ...s, [id]: [...list, ...(s[id] ?? []).filter((l) => isLocal(l) && !savedFor(l))] }));
   }, []);
 
   const markRead = useCallback((id: string) => {
     void api(`/api/conversations/${encodeURIComponent(id)}/read`, { method: "POST" }).catch(() => {});
     setConversations((s) => (s[id] ? { ...s, [id]: { ...s[id], unread: 0 } } : s));
   }, []);
+
+  /** Adds or replaces a message in its chat, if that chat's messages are loaded (others load when opened). */
+  const putMessage = useCallback((m: Message) => {
+    setMessages((s) => {
+      const list = s[m.conversationId];
+      return list ? { ...s, [m.conversationId]: mergeMessage(list, m) } : s;
+    });
+  }, []);
+
+  /** One change from the server, applied the same way the live stream's events used to be. */
+  const applyEvent = useCallback(
+    (ev: InboxEvent) => {
+      if (ev.type === "reset") {
+        setActiveId(null);
+        activeRef.current = null; // the reload runs before the next render
+        setMessages({});
+        needsReloadRef.current = true;
+        return;
+      }
+      const isActiveIncoming = ev.type === "message" && ev.message.direction === "in" && ev.conversation.id === activeRef.current && document.visibilityState === "visible";
+      setConversations((s) => ({ ...s, [ev.conversation.id]: isActiveIncoming ? { ...ev.conversation, unread: 0 } : ev.conversation }));
+      if (ev.type === "message") {
+        putMessage(ev.message);
+        if (isActiveIncoming) markRead(ev.conversation.id);
+      }
+    },
+    [markRead, putMessage],
+  );
+
+  /** We missed too many changes to catch up one by one: reload the list and the open chat. */
+  const reloadAfterGap = useCallback(async () => {
+    const id = activeRef.current;
+    setMessages((s) => (id && s[id] ? { [id]: s[id] } : {}));
+    await loadConversations();
+    if (id) await loadMessages(id);
+  }, [loadConversations, loadMessages]);
 
   // Coming back from "Continue with Facebook": reopen Settings with the result.
   useEffect(() => {
@@ -116,58 +256,218 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     }
   }, []);
 
+  // Connection status: every 30 s while the tab is looked at, and right away when it is again.
   useEffect(() => {
-    void loadConversations();
-    void loadStatus();
-    const t = setInterval(loadStatus, 30_000);
-    return () => clearInterval(t);
-  }, [loadConversations, loadStatus]);
+    const visible = () => document.visibilityState === "visible";
+    void loadStatus().catch(() => {});
+    const t = setInterval(() => {
+      if (visible()) void loadStatus().catch(() => {});
+    }, 30_000);
+    const wake = () => {
+      if (visible()) void loadStatus().catch(() => {});
+    };
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [loadStatus]);
 
-  // Live updates
+  // Live updates: ask the server what changed every few seconds (one request at a time).
   useEffect(() => {
-    const es = new EventSource("/api/events");
-    es.onopen = () => setLive(true);
-    es.onerror = () => {
-      setLive(false);
-      // The stream can't report 401 itself; check whether the session is still valid.
-      void fetch("/api/auth/session").then((r) => r.json()).then((s: { user: SessionUser | null }) => {
-        if (!s.user) window.location.href = "/login";
-      });
+    let stopped = false;
+    let running = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    let cursor: number | null = null;
+    let listLoaded = false;
+
+    const fetchUpdates = async (since: number | null): Promise<Updates> => {
+      const q = new URLSearchParams();
+      if (since !== null) q.set("since", String(since));
+      // Lets the server skip background work (the Telegram sync) for tabs nobody is looking at.
+      if (document.visibilityState === "visible") q.set("visible", "1");
+      const qs = q.toString();
+      const r = await api(`/api/updates${qs ? `?${qs}` : ""}`, { cache: "no-store" });
+      if (!r.ok) throw new Error(`Updates failed (${r.status})`);
+      return (await r.json()) as Updates;
     };
-    es.onmessage = (e) => {
-      const ev = JSON.parse(e.data) as InboxEvent;
-      if (ev.type === "reset") {
-        setActiveId(null);
-        setMessages({});
-        void loadConversations();
-        return;
+
+    /** A full reload asked for by a "reset" event; the flag stays set until it succeeds. */
+    async function reloadIfAsked() {
+      if (!needsReloadRef.current) return;
+      await reloadAfterGap();
+      needsReloadRef.current = false;
+    }
+
+    function schedule() {
+      clearTimeout(timer);
+      const base = document.visibilityState === "visible" ? POLL_VISIBLE_MS : POLL_HIDDEN_MS;
+      const delay = failures ? Math.min(POLL_MAX_MS, base * 2 ** Math.min(failures, 5)) : base;
+      timer = setTimeout(() => void poll(), delay);
+    }
+
+    async function poll() {
+      if (running || stopped) return;
+      running = true;
+      clearTimeout(timer);
+      try {
+        if (cursor === null) {
+          // The cursor comes before the list, so a change made while the list loads arrives with the next poll.
+          const first = await fetchUpdates(null);
+          if (stopped) return;
+          await loadConversations();
+          cursor = first.cursor;
+          listLoaded = true;
+        } else {
+          await reloadIfAsked();
+          const u = await fetchUpdates(cursor);
+          if (stopped) return;
+          // The cursor moves on only once the changes are in: if the reload fails, the next poll
+          // gets the same answer and tries again.
+          if (u.reset) await reloadAfterGap();
+          else for (const ev of u.events ?? []) applyEvent(ev);
+          cursor = u.cursor;
+          await reloadIfAsked();
+        }
+        failures = 0;
+        if (!stopped) setLive(true);
+      } catch {
+        failures++;
+        if (stopped) return;
+        setLive(false);
+        checkSession();
+        // Show the chats even while updates can't be fetched.
+        if (!listLoaded) await loadConversations().then(() => (listLoaded = true), () => {});
+      } finally {
+        running = false;
+        if (!stopped) schedule();
       }
-      const isActiveIncoming = ev.type === "message" && ev.message.direction === "in" && ev.conversation.id === activeRef.current && document.visibilityState === "visible";
-      setConversations((s) => ({ ...s, [ev.conversation.id]: isActiveIncoming ? { ...ev.conversation, unread: 0 } : ev.conversation }));
-      if (ev.type === "message") {
-        setMessages((s) => {
-          const list = s[ev.message.conversationId];
-          if (!list) return s;
-          const i = list.findIndex((m) => m.id === ev.message.id);
-          const next = i >= 0 ? list.map((m, j) => (j === i ? ev.message : m)) : [...list, ev.message];
-          return { ...s, [ev.message.conversationId]: next };
-        });
-        if (isActiveIncoming) markRead(ev.conversation.id);
-      }
+    }
+
+    // Back on the tab (or the network): catch up now instead of at the next slow tick.
+    const wake = () => {
+      if (document.visibilityState === "visible") void poll();
     };
-    return () => es.close();
-  }, [loadConversations, markRead]);
+    void poll();
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", wake);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", wake);
+    };
+  }, [applyEvent, loadConversations, reloadAfterGap]);
 
   // Open a chat
   useEffect(() => {
     if (!activeId) return;
     markRead(activeId);
     if (messages[activeId]) return;
-    void api(`/api/conversations/${encodeURIComponent(activeId)}/messages`)
-      .then((r) => r.json())
-      .then((list: Message[]) => setMessages((s) => ({ ...s, [activeId]: list })));
+    void loadMessages(activeId).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
+
+  /** Shows what the server answered to a send right away, without waiting for the next poll. */
+  const applySent = useCallback(
+    (sent: Sent) => {
+      const c = sent.conversation;
+      // Never replace a newer copy that a poll already brought.
+      if (c) setConversations((s) => (s[c.id] && s[c.id].lastAt > c.lastAt ? s : { ...s, [c.id]: c }));
+      if (sent.message) putMessage(sent.message);
+    },
+    [putMessage],
+  );
+
+  /** Changes (or, with null, removes) a placeholder bubble, if it is still there. */
+  const patchLocal = useCallback((convId: string, id: string, patch: Partial<Message> | null) => {
+    setMessages((s) => {
+      const list = s[convId];
+      if (!list?.some((x) => x.id === id)) return s;
+      return { ...s, [convId]: patch ? list.map((x) => (x.id === id ? { ...x, ...patch } : x)) : list.filter((x) => x.id !== id) };
+    });
+  }, []);
+
+  /**
+   * Sends a text behind a "sending" bubble. The placeholder's id goes along as clientId, so the
+   * server can recognise a resend and the saved message can find its placeholder.
+   * retryId: "Send again" on a bubble that wasn't confirmed. Returns an error for the message box, or null.
+   */
+  async function sendText(conv: Conversation, text: string, retryId?: string): Promise<string | null> {
+    const url = `/api/conversations/${encodeURIComponent(conv.id)}/messages`;
+    const id = retryId ?? `local:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    if (retryId) patchLocal(conv.id, id, { status: "sending", error: undefined });
+    else putMessage({ id, conversationId: conv.id, platform: conv.platform, direction: "out", text, at: Date.now(), status: "sending" });
+    const res = await postJson(url, { text, clientId: id });
+    if ("error" in res) {
+      // It may have been saved (even delivered): keep the bubble rather than invite a duplicate.
+      // A poll that brings the saved message replaces it. A retry keeps its bubble too, so the text isn't lost.
+      if (res.uncertain || retryId) {
+        patchLocal(conv.id, id, { status: "failed", error: res.uncertain ? UNCONFIRMED_TEXT : `Not sent: ${res.error}` });
+        return null;
+      }
+      // Turned down for sure: the text goes back in the box.
+      patchLocal(conv.id, id, null);
+      return res.error;
+    }
+    const saved = res.message;
+    setMessages((s) => {
+      const list = s[conv.id];
+      if (!list?.some((x) => x.id === id)) return s;
+      const swap = saved && !list.some((x) => x.id === saved.id);
+      return { ...s, [conv.id]: swap ? list.map((x) => (x.id === id ? saved : x)) : list.filter((x) => x.id !== id) };
+    });
+    applySent(res);
+    return null;
+  }
+
+  /** Sends a reply: text right away (with a "sending" bubble), files through Blob storage or the message form. */
+  async function send(conv: Conversation, m: Outgoing, onProgress: (p: number) => void): Promise<string | null> {
+    if (!m.file) return sendText(conv, m.text);
+    const url = `/api/conversations/${encodeURIComponent(conv.id)}/messages`;
+    let res: SendResult;
+    const f = m.file;
+    const mode = (status ?? (await loadStatus().catch(() => null)))?.uploads ?? "form";
+    if (mode === "blob") {
+      // Straight from the browser to storage: serverless requests can't carry big files.
+      let pathname: string;
+      try {
+        const blob = await upload(`incoming/${storageName(f.name)}`, f, {
+          access: "private",
+          handleUploadUrl: "/api/uploads",
+          contentType: f.type || undefined,
+          multipart: f.size > MULTIPART_BYTES,
+          onUploadProgress: (e) => onProgress(e.percentage / 100),
+        });
+        pathname = blob.pathname;
+      } catch {
+        checkSession();
+        return "The file didn't upload. Check your connection and try again.";
+      }
+      onProgress(1);
+      res = await postJson(url, {
+        text: m.text,
+        upload: { pathname, name: f.name, mime: f.type || "application/octet-stream", size: f.size, voice: m.voice, duration: m.duration, width: m.width, height: m.height },
+      });
+    } else {
+      const form = new FormData();
+      form.set("text", m.text);
+      form.set("file", f, f.name);
+      if (m.voice) form.set("voice", "1");
+      if (m.duration) form.set("duration", String(m.duration));
+      if (m.width && m.height) {
+        form.set("width", String(m.width));
+        form.set("height", String(m.height));
+      }
+      res = await postForm(url, form, onProgress);
+    }
+    // No answer: it may have gone through, so say so rather than invite a duplicate.
+    if ("error" in res) return res.uncertain ? UNCONFIRMED_FILE : res.error;
+    // Messenger sends a file and its caption as two messages; this is the last one, the poll brings the other.
+    applySent(res);
+    return null;
+  }
 
   const all = useMemo(() => Object.values(conversations).sort((a, b) => b.lastAt - a.lastAt), [conversations]);
   const unreadBy = useMemo(() => {
@@ -293,7 +593,15 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
       {/* Chat */}
       <main className={`${active ? "flex" : "hidden md:flex"} min-w-0 flex-1 flex-col`}>
         {active ? (
-          <ChatView key={active.id} conversation={active} messages={messages[active.id]} onBack={() => setActiveId(null)} />
+          <ChatView
+            key={active.id}
+            conversation={active}
+            messages={messages[active.id]}
+            onBack={() => setActiveId(null)}
+            onSend={(m, p) => send(active, m, p)}
+            onRetry={(m) => void sendText(active, m.text, m.id)}
+            onDiscard={(m) => patchLocal(active.id, m.id, null)}
+          />
         ) : (
           <div className="grid flex-1 place-items-center p-8 text-center">
             <div>
@@ -323,32 +631,53 @@ function RailButton({ active, onClick, label, badge, dot, children }: { active: 
   );
 }
 
-/** Uploads form data with progress (fetch can't report upload progress). Resolves to an error message or null. */
-function postForm(url: string, form: FormData, onProgress: (p: number) => void): Promise<string | null> {
+/** Uploads form data with progress (fetch can't report upload progress). Resolves to the answer or an error message. */
+function postForm(url: string, form: FormData, onProgress: (p: number) => void): Promise<SendResult> {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
+    /** The whole file reached the server: from then on a dropped connection may still have sent it. */
+    let uploaded = false;
     xhr.open("POST", url);
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.upload.onload = () => (uploaded = true);
     xhr.onload = () => {
       if (xhr.status === 401) {
         window.location.href = "/login";
-        return resolve("Not signed in");
+        return resolve({ error: "Not signed in" });
       }
-      if (xhr.status >= 200 && xhr.status < 300) return resolve(null);
-      let msg = `Upload failed (${xhr.status}).`;
+      let body: (Sent & { error?: string }) | null = null;
       try {
-        msg = (JSON.parse(xhr.responseText) as { error?: string }).error ?? msg;
+        body = JSON.parse(xhr.responseText) as Sent & { error?: string };
       } catch {
         /* not JSON */
       }
-      resolve(msg);
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(body ?? {});
+      // 413 without our JSON: the hosting platform refused the request before it reached the app.
+      const fallback = xhr.status === 413 ? "That file is too big to upload to this server." : `Upload failed (${xhr.status}).`;
+      // 5xx (including a platform timeout): the file may have been sent before it failed.
+      resolve({ error: body?.error ?? fallback, uncertain: xhr.status >= 500 });
     };
-    xhr.onerror = () => resolve("Upload failed. Check your connection.");
+    xhr.onerror = () => resolve({ error: "Upload failed. Check your connection.", uncertain: uploaded });
     xhr.send(form);
   });
 }
 
-function ChatView({ conversation: c, messages, onBack }: { conversation: Conversation; messages?: Message[]; onBack: () => void }) {
+function ChatView({
+  conversation: c,
+  messages,
+  onBack,
+  onSend,
+  onRetry,
+  onDiscard,
+}: {
+  conversation: Conversation;
+  messages?: Message[];
+  onBack: () => void;
+  onSend: (m: Outgoing, onProgress: (p: number) => void) => Promise<string | null>;
+  /** A text bubble the server didn't confirm: send it again, or drop it from the view. */
+  onRetry: (m: Message) => void;
+  onDiscard: (m: Message) => void;
+}) {
   const scroller = useRef<HTMLDivElement>(null);
   const addFile = useRef<((f: File) => void) | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -356,24 +685,6 @@ function ChatView({ conversation: c, messages, onBack }: { conversation: Convers
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
   }, [messages?.length]);
-
-  async function send(m: Outgoing, onProgress: (p: number) => void): Promise<string | null> {
-    const url = `/api/conversations/${encodeURIComponent(c.id)}/messages`;
-    if (m.file) {
-      const form = new FormData();
-      form.set("text", m.text);
-      form.set("file", m.file, m.file.name);
-      if (m.voice) form.set("voice", "1");
-      if (m.duration) form.set("duration", String(m.duration));
-      if (m.width && m.height) {
-        form.set("width", String(m.width));
-        form.set("height", String(m.height));
-      }
-      return postForm(url, form, onProgress);
-    }
-    const r = await api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: m.text }) });
-    return r.ok ? null : ((await r.json().catch(() => ({}))) as { error?: string }).error ?? "Couldn't send.";
-  }
 
   const dropProps = {
     onDragOver: (e: React.DragEvent) => {
@@ -444,9 +755,21 @@ function ChatView({ conversation: c, messages, onBack }: { conversation: Convers
                       {out && m.status === "sent" && <Icon d={paths.check} className="size-3" />}
                     </div>
                   </div>
-                  {m.status === "failed" && (
+                  {m.status === "failed" && !isLocal(m) && (
                     <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-rose-600">
                       <Icon d={paths.alert} className="size-3.5" /> Not sent{m.error ? `: ${m.error}` : ""}
+                    </div>
+                  )}
+                  {m.status === "failed" && isLocal(m) && (
+                    <div className="mt-1 text-right text-[11px] text-rose-600">
+                      <span className="inline-flex items-start gap-1">
+                        <Icon d={paths.alert} className="mt-px size-3.5 shrink-0" />
+                        <span>{m.error}</span>
+                      </span>
+                      <span className="mt-0.5 flex justify-end gap-3">
+                        <button onClick={() => onRetry(m)} className="font-medium underline-offset-2 hover:underline">Send again</button>
+                        <button onClick={() => onDiscard(m)} className="text-muted underline-offset-2 hover:underline">Remove</button>
+                      </span>
                     </div>
                   )}
                 </div>
@@ -456,7 +779,7 @@ function ChatView({ conversation: c, messages, onBack }: { conversation: Convers
         })}
       </div>
 
-      <Composer key={c.id} platform={c.platform} demo={c.demo} onSend={send} fileRef={addFile} />
+      <Composer key={c.id} platform={c.platform} demo={c.demo} onSend={onSend} fileRef={addFile} />
     </div>
   );
 }

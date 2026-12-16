@@ -5,7 +5,7 @@ import { getUser } from "@/lib/store";
 export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }) {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  const avatar = getUser((await ctx.params).id)?.avatar;
+  const avatar = (await getUser((await ctx.params).id))?.avatar;
   if (!avatar) return new Response("Not found", { status: 404 });
   return new Response(new Uint8Array(Buffer.from(avatar.data, "base64")), {
     headers: {

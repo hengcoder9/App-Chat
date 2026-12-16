@@ -1,121 +1,79 @@
-import fs from "node:fs/promises";
-import path from "node:path";
-import { downloadChatPhoto } from "./platforms/telegram-user";
-import { getConversation } from "./store";
+import { deleteFile, putFile, serveStored } from "./files";
+import { deleteMeta, getConversation, getMeta, kvGet, kvSet, metaWithPrefix, setMeta } from "./store";
 
 /*
- * Telegram chat photos, cached on disk as data/avatars/tg/<peer>_<photo>.jpg.
- * A chat's photo id is in its URL, so a cached file never goes stale: a new photo means a new file.
- * Downloads are de-duplicated and limited to a few at a time, so opening a long chat list doesn't
- * fire dozens of Telegram requests at once (that would risk FLOOD_WAIT on your account).
+ * Telegram chat photos, stored (lib/files.ts) as avatars/tg/<peer>_<photo>.jpg.
+ * A chat's photo id is in its URL, so a stored photo never goes stale: a new photo means a new file.
  *
- * "missing" (Telegram says there is no such photo) is remembered for 10 minutes;
- * "unavailable" (not connected yet, timeout, network, flood wait) only for 30 seconds, so it is retried.
+ * Serverless: a browser request can't open its own Telegram connection for every photo in a chat list
+ * (dozens of cold connects, flood risk, one account key shared by many instances). So a request for a
+ * photo we don't have yet only records it as wanted; the next Telegram sync (lib/platforms/telegram-user.ts),
+ * which is connected anyway, downloads a batch of wanted photos. Meanwhile the browser shows initials
+ * and asks again a minute later.
+ *
+ * "missing" (Telegram says there is no such photo, or the download failed) is remembered for 10 minutes.
  */
 
-export type AvatarResult = { data: Buffer } | { missing: true } | { unavailable: true };
-
-const DIR = path.join(process.cwd(), "data", "avatars", "tg");
-const MAX_PARALLEL = 3;
+const WANT = "tg.wantAvatar:";
+const MISSING = "tg.avatarMissing:";
 const MISS_TTL = 10 * 60_000;
-const RETRY_AFTER = 30_000;
-/** How long one download may take (peer lookup + download), counted once it has a slot. */
-const DEADLINE = 25_000;
-/** How long a browser request waits; a download still running after that finishes (and is cached) in the background. */
-const WAIT = 30_000;
-/** A timed-out Telegram call keeps running; its slot is held until it ends, but no longer than this. */
-const SLOT_CAP = 120_000;
 
-interface AvatarState {
-  inflight: Map<string, Promise<AvatarResult>>;
-  misses: Map<string, { until: number; missing: boolean }>;
-  running: number;
-  queue: (() => void)[];
-}
-const g = globalThis as unknown as { __tgAvatar?: AvatarState };
-const st: AvatarState = (g.__tgAvatar ??= { inflight: new Map(), misses: new Map(), running: 0, queue: [] });
+export const avatarKey = (peer: string, photo: string) => `avatars/tg/${peer}_${photo}.jpg`;
 
-/** Runs fn when one of MAX_PARALLEL slots is free; the slot stays taken until fn's promise really settles. */
-async function limited<T>(fn: () => Promise<T>): Promise<T> {
-  // A finished task hands its slot straight to the next one in the queue, so `running` never overshoots.
-  if (st.running >= MAX_PARALLEL) await new Promise<void>((resolve) => st.queue.push(resolve));
-  else st.running++;
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    clearTimeout(cap);
-    const next = st.queue.shift();
-    if (next) next();
-    else st.running--;
-  };
-  const cap = setTimeout(release, SLOT_CAP);
-  const raw = Promise.resolve().then(fn);
-  raw.then(release, release);
-  return raw;
-}
+const IMMUTABLE = { "cache-control": "private, max-age=31536000, immutable" };
 
-function withDeadline<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("timed out")), ms);
-  });
-  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
-}
+/** Telegram's data centers are 1-5. A wrong one would make the download loop forever, so anything else is refused. */
+const validDc = (dc: number) => Number.isInteger(dc) && dc >= 1 && dc <= 5;
 
-/** Telegram's 400 errors (PHOTO_INVALID, CHANNEL_PRIVATE, PEER_ID_INVALID…) mean the photo can't be had. */
-const isMissing = (e: unknown) => (e as { code?: unknown })?.code === 400;
-
-async function saveToDisk(peer: string, photo: string, data: Buffer) {
-  try {
-    await fs.mkdir(DIR, { recursive: true });
-    await fs.writeFile(path.join(DIR, `${peer}_${photo}.jpg`), data);
-    // Drop this chat's older photos, but only when this one is the chat's current photo
-    // (a stale tab asking for an old photo must not delete the new one).
-    if (!getConversation(`telegram:u${peer}`)?.avatarUrl?.includes(`&photo=${photo}&`)) return;
-    for (const f of await fs.readdir(DIR)) {
-      if (f.startsWith(`${peer}_`) && f !== `${peer}_${photo}.jpg`) await fs.unlink(path.join(DIR, f)).catch(() => {});
-    }
-  } catch (e) {
-    console.error("[telegram account] couldn't cache a chat photo:", (e as Error).message); // still served from memory
-  }
-}
-
-/** Callers must pass validated values: peer and photo are integers, dc is a small integer. */
-export function chatAvatar(peer: string, photo: string, dc: number): Promise<AvatarResult> {
+/**
+ * Serves a stored chat photo, or null when we don't have it (then it's recorded as wanted, unless
+ * Telegram said it doesn't exist: `missing`). Callers must pass validated values: integers.
+ * Only the chat's current photo is ever wanted, with the data center stored with the chat (not the one
+ * in the request), so a made-up URL can't make the sync download something else.
+ */
+export async function chatAvatar(req: Request, peer: string, photo: string): Promise<Response | "missing" | "pending"> {
+  const res = await serveStored(req, avatarKey(peer, photo), "image/jpeg", `${peer}_${photo}.jpg`, IMMUTABLE);
+  if (res.ok) return res;
   const key = `${peer}_${photo}`;
-  const now = Date.now();
-  const miss = st.misses.get(key);
-  if (miss && now < miss.until) return Promise.resolve(miss.missing ? { missing: true } : { unavailable: true });
-  if (miss) st.misses.delete(key);
+  if (await kvGet(MISSING + key)) return "missing";
+  // Only write when it's new: a chat list asks for many photos at once, again and again.
+  if ((await getMeta(WANT + key)) != null) return "pending";
+  const url = (await getConversation(`telegram:u${peer}`))?.avatarUrl ?? "";
+  const m = /[?&]photo=(\d+)&dc=(\d+)/.exec(url);
+  // Not this chat's photo (an old URL from before it changed, or no such chat): nothing to fetch.
+  if (!m || m[1] !== photo || !validDc(Number(m[2]))) return "missing";
+  await setMeta(WANT + key, Number(m[2]));
+  return "pending";
+}
 
-  let p = st.inflight.get(key);
-  if (!p) {
-    p = (async (): Promise<AvatarResult> => {
-      const cached = await fs.readFile(path.join(DIR, `${key}.jpg`)).catch(() => null);
-      if (cached?.length) return { data: cached };
-      let data: Buffer | null;
-      try {
-        data = await limited(() => withDeadline(downloadChatPhoto(peer, photo, dc), DEADLINE));
-      } catch (e) {
-        const missing = isMissing(e);
-        if (!missing) console.error("[telegram account] chat photo not available yet:", (e as { errorMessage?: string })?.errorMessage ?? (e as Error)?.message);
-        st.misses.set(key, { until: Date.now() + (missing ? MISS_TTL : RETRY_AFTER), missing });
-        return missing ? { missing: true } : { unavailable: true };
-      }
-      if (!data) {
-        st.misses.set(key, { until: Date.now() + MISS_TTL, missing: true });
-        return { missing: true };
-      }
-      await saveToDisk(peer, photo, data);
-      return { data };
-    })().finally(() => st.inflight.delete(key));
-    st.inflight.set(key, p);
+/** Photos browsers asked for that we haven't downloaded yet (up to `limit`). Bad entries are dropped. */
+export async function wantedAvatars(limit: number): Promise<{ peer: string; photo: string; dc: number }[]> {
+  const out: { peer: string; photo: string; dc: number }[] = [];
+  for (const [k, dc] of Object.entries(await metaWithPrefix(WANT))) {
+    const m = /^(-?\d+)_(\d+)$/.exec(k.slice(WANT.length));
+    if (!m || !validDc(Number(dc))) {
+      await deleteMeta(k);
+      continue;
+    }
+    out.push({ peer: m[1], photo: m[2], dc: Number(dc) });
+    if (out.length >= limit) break;
   }
-  // Same-photo requests share one download (it stays in `inflight` while queued), so retries don't pile up.
-  let timer: NodeJS.Timeout | undefined;
-  const wait = new Promise<AvatarResult>((resolve) => {
-    timer = setTimeout(() => resolve({ unavailable: true }), WAIT);
-  });
-  return Promise.race([p, wait]).finally(() => clearTimeout(timer));
+  return out;
+}
+
+export async function storeAvatar(peer: string, photo: string, data: Buffer) {
+  await putFile(avatarKey(peer, photo), data, "image/jpeg");
+  await deleteMeta(`${WANT}${peer}_${photo}`);
+}
+
+/** Telegram has no bytes for this photo (or won't give them, or the download failed): stop asking for 10 minutes. */
+export async function avatarMissing(peer: string, photo: string) {
+  await kvSet(`${MISSING}${peer}_${photo}`, 1, MISS_TTL);
+  await deleteMeta(`${WANT}${peer}_${photo}`);
+}
+
+/** A chat changed its photo: drop the old stored file (a new photo has a new key). */
+export async function dropAvatar(peer: string, photo: string) {
+  await deleteFile(avatarKey(peer, photo));
+  await deleteMeta(`${WANT}${peer}_${photo}`);
 }

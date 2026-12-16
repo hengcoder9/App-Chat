@@ -1,270 +1,517 @@
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
 import QRCode from "qrcode";
-import { Api, TelegramClient, helpers, sessions, utils } from "telegram";
-import type { NewMessageEvent } from "telegram/events";
+import { Api, TelegramClient, errors, helpers, password as srp, sessions, utils } from "telegram";
 import type { LogLevel } from "telegram/extensions/Logger";
+import { cfg, loadSettings } from "../config";
 import { publish } from "../events";
 import { ingest } from "../ingest";
+import { LeaseBusyError, tryWithLease, withLease } from "../lock";
 import { seal, unseal } from "../secure";
-import { deleteConversation, deleteMeta, getConversation, getMeta, listConversations, putConversation, setMeta } from "../store";
+import {
+  deleteConversation,
+  deleteMeta,
+  getConversation,
+  getMeta,
+  kvDel,
+  kvGet,
+  kvIncr,
+  kvSet,
+  listConversations,
+  listMessages,
+  metaWithPrefix,
+  putConversation,
+  releaseLease,
+  setMeta,
+  tryLease,
+} from "../store";
+import { avatarMissing, dropAvatar, storeAvatar, wantedAvatars } from "../tg-avatars";
 import type { Attachment, Conversation, PlatformStatus, TelegramLoginState } from "../types";
-import { cfg } from "../config";
 import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads";
 
 /*
  * Your own Telegram account (MTProto, via GramJS): sign in with a QR code or phone number,
  * then every private chat, group and channel you're in shows up in the inbox.
  * Needs TELEGRAM_API_ID / TELEGRAM_API_HASH from https://my.telegram.org → API development tools.
+ *
+ * Built for serverless (many short-lived instances) as well as one PC:
+ * - No connection stays open between requests. Each piece of work connects with the stored session,
+ *   does its job and disconnects (withTelegram). Work running at the same time in one instance shares
+ *   one connection.
+ * - Only one instance in the whole deployment may use the account's key at a time (the shared lease
+ *   "telegram"): Telegram kills a session it sees used from two places at once (AUTH_KEY_DUPLICATED).
+ *   The lease is released only after every connection of the client is closed.
+ * - New messages are fetched by syncTelegram, which open inboxes trigger while they poll for updates.
+ * - Sign-in keeps its progress in the shared store, so each step can run on a different instance.
  */
 
 const SESSION_KEY = "telegramUser.session";
 const ME_KEY = "telegramUser.me";
 /** App user id of the admin who connected the account (missing for connections made before this was recorded). */
 const OWNER_KEY = "telegramUser.owner";
+/** Why the stored session was dropped (shown until the next sign-in). */
+const ERROR_KEY = "telegramUser.error";
+const SYNC_LAST = "tg.sync.lastAt";
+const SYNC_ERROR = "tg.sync.error";
+/** kv: set while a sync ran recently (throttle). */
+const SYNC_MARK = "tg.sync.at";
+/** kv: time until which Telegram asked us to wait (FLOOD_WAIT). */
+const FLOOD_KEY = "tg.flood.until";
+const PEER = "tgu.peer:";
+/** Newest message id of each chat that's been imported, so a sync fetches only what's newer. */
+const TOP = "tgu.top:";
+/** Chats read in the inbox whose "read" couldn't reach Telegram yet: "<newest id read>:<when>". The next sync retries. */
+const READ_PENDING = "tgu.readPending:";
+const LEASE = "telegram";
+const SYNC_EVERY = 20_000;
 
-export const telegramOwner = () => getMeta(OWNER_KEY) as string | undefined;
+/*
+ * Time limits. Every Telegram route's worst case is roughly:
+ * this instance's previous connection closing (DESTROY_MS) + lease wait + CONNECT_MS + the work + DESTROY_MS.
+ * Keep each route's maxDuration well above that.
+ */
+const LEASE_TTL = 60_000;
+/** Renewed this often while connected, so a long upload never outlives its lease. */
+const RENEW_EVERY = 15_000;
+const CONNECT_MS = 20_000;
+const DESTROY_MS = 8_000;
+
+export const telegramOwner = async () => (await getMeta(OWNER_KEY)) as string | undefined;
 
 // Loaded with Node's require so it is the same (unbundled) GramJS copy as "telegram" above;
 // GramJS relies on instanceof checks, so two copies would break it.
 const nodeRequire = createRequire(path.join(process.cwd(), "package.json"));
-const { NewMessage } = nodeRequire("telegram/events") as typeof import("telegram/events");
 const { CustomFile } = nodeRequire("telegram/client/uploads") as typeof import("telegram/client/uploads");
 
 const apiId = () => Number(cfg("TELEGRAM_API_ID") || 0);
 const apiHash = () => cfg("TELEGRAM_API_HASH");
 export const telegramUserAvailable = () => Boolean(apiId() && apiHash());
 
-interface State {
-  client?: TelegramClient;
-  me?: string;
-  error?: string;
-  login: TelegramLoginState;
-  loginClient?: TelegramClient;
-  loginRun?: number;
-  pending?: { kind: "code" | "password"; resolve: (v: string) => void; reject: (e: Error) => void };
-}
-const g = globalThis as unknown as { __tgUser?: State };
-const S: State = (g.__tgUser ??= { login: { step: "idle" } });
+const NOT_CONNECTED = "Your Telegram account isn't connected. Sign in again in Settings.";
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function newClient(session = "") {
   const client = new TelegramClient(new sessions.StringSession(session), apiId(), apiHash(), {
-    connectionRetries: 5,
+    connectionRetries: 3,
+    // Longer flood waits are reported instead of slept through: a request can't wait minutes.
+    floodSleepThreshold: 5,
     deviceModel: "Chating",
     systemVersion: "Web",
     appVersion: "1.0",
   });
   client.setLogLevel("error" as LogLevel);
+  return guardClient(client);
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
+/* ---------- GramJS guards ---------- */
+
+/*
+ * GramJS 2.26 internals this file relies on (checked against node_modules/telegram 2.26.22):
+ * - Uploads and downloads borrow extra connections ("exported senders") through getSender(dcId),
+ *   even for the account's own data center, where that extra connection uses the account's main key.
+ * - disconnect() reads _exportedSenderPromises / _exportedSenderReleaseTimeouts with Object.values,
+ *   but they are Maps, so it closes none of those connections and leaves their 30 s release timers
+ *   running (which may even reconnect them). destroyQuietly closes them itself.
+ * - _borrowExportedSender retries a failed borrow at once and forever (no pause), which starves the
+ *   whole process when a data center can't be found.
+ */
+
+interface GramSender {
+  connect: (...args: unknown[]) => Promise<boolean>;
+  disconnect: () => Promise<void>;
+  isConnected: () => boolean;
+  __guarded?: boolean;
+}
+interface GramInternals {
+  session: { dcId: number };
+  _sender?: GramSender;
+  _destroyed: boolean;
+  _exportedSenderPromises: Map<number, Promise<GramSender | undefined>>;
+  _exportedSenderReleaseTimeouts: Map<number, NodeJS.Timeout>;
+  _borrowExportedSender: (dcId: number, shouldReconnect?: boolean, existing?: GramSender) => Promise<GramSender>;
+  _createExportedSender: (dcId: number) => GramSender;
+  _switchDC: (dcId: number) => Promise<void>;
+  getSender: (dcId?: number) => Promise<GramSender | undefined>;
+  connect: () => Promise<boolean>;
+  /** Set by destroyQuietly: from then on nothing may connect again. */
+  __closed?: boolean;
+}
+
+const CLOSED = "The Telegram connection was closed.";
+/** Telegram's data centers are 1-5; anything else would make GramJS loop forever. */
+export const validDc = (dc: unknown): dc is number => Number.isInteger(dc) && (dc as number) >= 1 && (dc as number) <= 5;
+
+/** A rejected promise that doesn't count as unhandled when GramJS calls without waiting (its timers). */
+function rejected<T>(e: Error): Promise<T> {
+  const p = Promise.reject(e);
+  p.catch(() => {});
+  return p;
+}
+
+/** Makes a client safe to close for good (see above). Applied by newClient to every client. */
+function guardClient(client: TelegramClient): TelegramClient {
+  const c = client as unknown as GramInternals;
+
+  // Once closed, a connection GramJS tries to (re)open never starts: its reconnect loops just stop
+  // here. One that was already connecting when we closed is dropped as soon as it's up.
+  const guardSender = (s: GramSender | undefined) => {
+    if (!s || s.__guarded) return s;
+    s.__guarded = true;
+    const connect = s.connect.bind(s);
+    s.connect = async (...args: unknown[]) => {
+      if (c.__closed) return new Promise<boolean>(() => {});
+      const ok = await connect(...args);
+      if (c.__closed) await s.disconnect().catch(() => {});
+      return ok;
+    };
+    return s;
+  };
+
+  const connect = c.connect.bind(c);
+  c.connect = async () => {
+    if (c.__closed) throw new Error(CLOSED);
+    const ok = await connect();
+    guardSender(c._sender);
+    if (c.__closed) {
+      await c._sender?.disconnect().catch(() => {});
+      throw new Error(CLOSED);
+    }
+    return ok;
+  };
+
+  const switchDC = c._switchDC.bind(c);
+  c._switchDC = (dcId) => (c.__closed ? rejected(new Error(CLOSED)) : switchDC(dcId));
+
+  const createSender = c._createExportedSender.bind(c);
+  c._createExportedSender = (dcId) => guardSender(createSender(dcId))!;
+
+  const getSender = c.getSender.bind(c);
+  c.getSender = (dcId) => {
+    if (c.__closed) return rejected(new Error(CLOSED));
+    // Our own data center: use the main connection. GramJS would open a second one with the same key.
+    if (!dcId || dcId === c.session.dcId) return Promise.resolve(c._sender);
+    if (!validDc(dcId)) return rejected(new Error(`Telegram has no data center ${dcId}.`));
+    return getSender(dcId);
+  };
+
+  const borrow = c._borrowExportedSender.bind(c);
+  const failures = new Map<number, number>();
+  c._borrowExportedSender = (dcId, shouldReconnect, existing) => {
+    const p = (async () => {
+      if (c.__closed) throw new Error(CLOSED);
+      if (!validDc(dcId)) throw new Error(`Telegram has no data center ${dcId}.`);
+      if (shouldReconnect && !existing) {
+        // GramJS's retry after a failed borrow: pause (so timers and I/O still run) and give up after a few.
+        const n = (failures.get(dcId) ?? 0) + 1;
+        failures.set(dcId, n);
+        if (n > 3) {
+          failures.delete(dcId);
+          throw new Error(`Couldn't reach Telegram data center ${dcId}.`);
+        }
+        await sleep(1000);
+        if (c.__closed) throw new Error(CLOSED);
+      }
+      const sender = await borrow(dcId, shouldReconnect, existing);
+      failures.delete(dcId);
+      return sender;
+    })();
+    p.catch(() => {});
+    return p;
+  };
   return client;
 }
 
-/* ---------- login ---------- */
+/**
+ * Closes the client and every extra connection it opened, so nothing uses the key after this.
+ * Returns false if that didn't finish within DESTROY_MS (the caller then must not release the lease).
+ * destroy (not disconnect): it also stops GramJS's ping loop, which would otherwise keep the connection alive.
+ */
+async function destroyQuietly(client: TelegramClient): Promise<boolean> {
+  const c = client as unknown as GramInternals;
+  c.__closed = true;
+  const clearTimers = () => {
+    for (const t of c._exportedSenderReleaseTimeouts.values()) clearTimeout(t);
+    c._exportedSenderReleaseTimeouts.clear();
+  };
+  const work = (async () => {
+    // A borrow that was under way may add another sender or timer while we close the first ones: repeat.
+    for (let round = 0; round < 3; round++) {
+      clearTimers();
+      const pending = [...c._exportedSenderPromises.values()];
+      c._exportedSenderPromises.clear();
+      if (!pending.length) break;
+      await Promise.allSettled(pending.map((p) => Promise.resolve(p).then((s) => s?.disconnect())));
+    }
+    await client.destroy();
+    clearTimers();
+  })();
+  return withTimeout(work, DESTROY_MS, "Disconnecting").then(
+    () => true,
+    () => false,
+  );
+}
+
+/* ---------- errors ---------- */
 
 const FRIENDLY: Record<string, string> = {
   PHONE_NUMBER_INVALID: "That phone number isn't valid. Use international format, e.g. +855 12 345 678.",
   PHONE_NUMBER_BANNED: "This phone number is banned by Telegram.",
+  PHONE_NUMBER_UNOCCUPIED: "This phone number has no Telegram account. Create one in the Telegram app first.",
   PHONE_CODE_INVALID: "Wrong code. Check the code Telegram sent you and try again.",
   PHONE_CODE_EMPTY: "Enter the code Telegram sent you.",
   PHONE_CODE_EXPIRED: "The code expired. Start again to get a new one.",
   PASSWORD_HASH_INVALID: "Wrong two-step verification password.",
+  AUTH_TOKEN_EXPIRED: "The QR code expired. Start again.",
   API_ID_INVALID: "TELEGRAM_API_ID / TELEGRAM_API_HASH are not valid.",
   AUTH_USER_CANCEL: "Sign-in cancelled.",
 };
 const RETRY = new Set(["PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PASSWORD_HASH_INVALID"]);
+/** Telegram answers that mean the stored session is dead for good: sign in again. */
+const DEAD = new Set(["AUTH_KEY_UNREGISTERED", "AUTH_KEY_INVALID", "AUTH_KEY_DUPLICATED", "SESSION_REVOKED", "SESSION_EXPIRED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN"]);
 
 function errCode(err: unknown) {
   const e = err as { errorMessage?: string; message?: string };
-  return e.errorMessage ?? e.message ?? String(err);
+  return e?.errorMessage ?? e?.message ?? String(err);
 }
 /** errCode, plus where it happened when it isn't a Telegram error (those have a code; anything else is a bug here). */
 function errWhere(err: unknown) {
   if ((err as { errorMessage?: string })?.errorMessage) return errCode(err);
   return `${errCode(err)}\n${(err as Error)?.stack?.split("\n").slice(1, 7).join("\n") ?? ""}`;
 }
+function floodSeconds(err: unknown): number | null {
+  if (err instanceof errors.FloodWaitError || errCode(err).startsWith("FLOOD_")) return Number((err as { seconds?: number }).seconds ?? 0) || null;
+  return null;
+}
 function friendly(err: unknown) {
+  const s = floodSeconds(err);
+  if (s != null) return `Telegram asks to wait ${s > 90 ? Math.ceil(s / 60) + " min" : s + " s"} before trying again.`;
   const code = errCode(err);
-  if (code.startsWith("FLOOD_WAIT")) {
-    const s = Number((err as { seconds?: number }).seconds ?? 0);
-    return `Telegram asks to wait ${s > 90 ? Math.ceil(s / 60) + " min" : s + " s"} before trying again.`;
-  }
   return FRIENDLY[code] ?? code;
 }
 
-export function loginState(): TelegramLoginState {
-  return S.login;
+/** Thrown when another instance is using the Telegram account and didn't finish in time. */
+export class TelegramBusyError extends LeaseBusyError {
+  constructor(message = "Telegram is busy with another request. Try again in a moment.") {
+    super(LEASE);
+    this.name = "TelegramBusyError";
+    this.message = message;
+  }
 }
 
-/** ownerId: the app user signing in; recorded as the account's owner once sign-in succeeds. */
-export async function beginLogin(method: "qr" | "phone", phone?: string, ownerId?: string) {
-  if (!telegramUserAvailable()) throw new Error("Set TELEGRAM_API_ID and TELEGRAM_API_HASH in .env.local first.");
-  if (method === "phone" && !/^\+?[\d\s()-]{6,20}$/.test(phone ?? "")) throw new Error(FRIENDLY.PHONE_NUMBER_INVALID);
-  await cancelLogin();
-
-  const run = (S.loginRun ?? 0) + 1;
-  S.loginRun = run;
-  const current = () => S.loginRun === run;
-  const cleanPhone = phone?.replace(/[\s()-]/g, "");
-  S.login = { step: "starting", method, phone: cleanPhone };
-
-  const client = newClient();
-  S.loginClient = client;
-  await client.connect();
-
-  const ask = (kind: "code" | "password", extra: Partial<TelegramLoginState> = {}) =>
-    new Promise<string>((resolve, reject) => {
-      if (!current()) return reject(new Error("AUTH_USER_CANCEL"));
-      S.pending = { kind, resolve, reject };
-      S.login = { ...S.login, ...extra, step: kind, qrSvg: undefined };
-    });
-
-  const common = {
-    password: (hint?: string) => ask("password", { passwordHint: hint || undefined }),
-    onError: async (err: Error) => {
-      if (!current()) return true;
-      S.login = { ...S.login, error: friendly(err) };
-      return !RETRY.has(errCode(err)); // true = stop
-    },
-  };
-  const creds = { apiId: apiId(), apiHash: apiHash() };
-
-  const signIn =
-    method === "qr"
-      ? client.signInUserWithQrCode(creds, {
-          ...common,
-          qrCode: async ({ token, expires }) => {
-            if (!current()) throw new Error("AUTH_USER_CANCEL");
-            const url = `tg://login?token=${Buffer.from(token).toString("base64url")}`;
-            S.login = { ...S.login, step: "qr", qrSvg: await QRCode.toString(url, { type: "svg", margin: 1 }), qrExpires: expires * 1000 };
-          },
-        })
-      : client.signInUser(creds, { ...common, phoneNumber: cleanPhone!, phoneCode: () => ask("code") });
-
-  signIn
-    .then(async () => {
-      if (!current()) return client.destroy();
-      S.loginClient = undefined;
-      S.pending = undefined;
-      setMeta(SESSION_KEY, seal(client.session.save() as unknown as string));
-      if (ownerId) setMeta(OWNER_KEY, ownerId);
-      else deleteMeta(OWNER_KEY);
-      await adopt(client);
-      S.login = { step: "done" };
-    })
-    .catch(async (err) => {
-      if (!current()) return;
-      S.login = { step: "error", method, phone: cleanPhone, error: friendly(err) };
-      S.pending = undefined;
-      S.loginClient = undefined;
-      await client.destroy().catch(() => {});
-    });
-}
-
-export function submitLogin(kind: "code" | "password", value: string) {
-  if (!S.pending || S.pending.kind !== kind) throw new Error("Telegram isn't waiting for that right now.");
-  const p = S.pending;
-  S.pending = undefined;
-  S.login = { ...S.login, step: "starting", error: undefined };
-  p.resolve(value.trim());
-}
-
-export async function cancelLogin() {
-  S.loginRun = (S.loginRun ?? 0) + 1;
-  S.pending?.reject(new Error("AUTH_USER_CANCEL"));
-  S.pending = undefined;
-  const c = S.loginClient;
-  S.loginClient = undefined;
-  if (S.login.step !== "done") S.login = { step: "idle" };
-  await c?.destroy().catch(() => {});
-}
-
-/* ---------- connected client ---------- */
-
-async function adopt(client: TelegramClient) {
-  if (S.client && S.client !== client) await S.client.destroy().catch(() => {});
-  S.client = client;
-  S.error = undefined;
-  const me = (await client.getMe()) as Api.User;
-  S.me = [me.firstName, me.lastName].filter(Boolean).join(" ") + (me.username ? ` (@${me.username})` : me.phone ? ` (+${me.phone})` : "");
-  setMeta(ME_KEY, S.me);
-  client.addEventHandler((e: NewMessageEvent) => void onNewMessage(e), new NewMessage({}));
-  console.log("[telegram account] connected as", S.me);
-  await syncDialogs().catch((e) => console.error("[telegram account] dialog sync failed:", errWhere(e)));
-  void deepSync(); // older chats: photos, names and access keys
-}
-
-/** Called once at server start: reconnect with the saved session. */
-export async function startTelegramUser() {
-  if (!telegramUserAvailable() || S.client) return;
-  const session = unseal(getMeta(SESSION_KEY) as string | undefined);
-  if (!session) return;
-  const client = newClient(session);
+/** Remembers a flood wait (so syncs pause) and drops a session Telegram says is dead. Never throws. */
+async function noteError(err: unknown, sealed: string | undefined) {
   try {
-    await client.connect();
-    if (!(await client.checkAuthorization())) {
-      deleteMeta(SESSION_KEY);
-      S.error = "The Telegram session was ended (signed out from another device). Sign in again.";
-      await client.destroy();
+    const flood = floodSeconds(err);
+    if (flood) {
+      await kvSet(FLOOD_KEY, Date.now() + flood * 1000, flood * 1000);
       return;
     }
-    await adopt(client);
+    const code = errCode(err);
+    if (!DEAD.has(code)) return;
+    // Only if it's still the session that failed: a new sign-in may have replaced it meanwhile.
+    if (!sealed || (await getMeta(SESSION_KEY)) !== sealed) return;
+    await deleteMeta(SESSION_KEY);
+    await setMeta(
+      ERROR_KEY,
+      code === "AUTH_KEY_DUPLICATED"
+        ? "Telegram ended this app's session because it was used from two places at once. Sign in again."
+        : "The Telegram session was ended (signed out from another device). Sign in again.",
+    );
+    console.error("[telegram account] session ended by Telegram:", code);
+    await publish({ type: "reset" });
   } catch (e) {
-    S.error = friendly(e);
-    console.error("[telegram account]", S.error);
+    console.error("[telegram account] couldn't record an error:", (e as Error).message);
   }
 }
 
-export async function logoutTelegramUser() {
-  const c = S.client;
-  S.client = undefined;
-  S.me = undefined;
-  if (c) {
-    await c.invoke(new Api.auth.LogOut()).catch(() => {});
-    await c.destroy().catch(() => {});
-  }
-  deleteMeta(SESSION_KEY);
-  deleteMeta(ME_KEY);
-  deleteMeta(OWNER_KEY);
-  for (const conv of listConversations()) if (conv.platform === "telegram" && conv.source === "user") deleteConversation(conv.id);
-  deleteMeta("tgu.hist:", true);
-  deleteMeta("tgu.peer:", true);
-  S.login = { step: "idle" };
-  publish({ type: "reset" });
+/* ---------- connection ---------- */
+
+/** What a piece of work gets besides the client. */
+interface Ctx {
+  /** The sealed session the connection uses. */
+  sealed?: string;
+  /** Set once the caller stopped waiting (time limit, or the lease was lost): long work should stop. */
+  aborted: boolean;
 }
 
-export function telegramUserStatus(): AppStatusTelegramUser {
-  const available = telegramUserAvailable();
-  const connected = Boolean(S.client?.connected);
-  return {
-    available,
-    configured: available && Boolean(S.client || getMeta(SESSION_KEY)),
-    connected,
-    account: S.me ?? (getMeta(ME_KEY) as string | undefined),
-    mode: "account",
-    error: connected ? undefined : S.error,
-    login: S.login,
-    ownerId: telegramOwner(),
-  };
+interface Shared {
+  users: number;
+  /** The sealed session it connected with. */
+  sealed?: string;
+  ready: Promise<TelegramClient>;
+  /** Rejects if the lease is lost while connected (the client is then closed at once). */
+  lost: Promise<never>;
+  close: () => void;
+  closed: Promise<void>;
 }
-type AppStatusTelegramUser = PlatformStatus & { available: boolean; login: TelegramLoginState; ownerId?: string };
+const G = globalThis as unknown as { __tgShared?: Shared; __tgClosing?: Promise<void>; __tgSyncing?: boolean; __tgSyncTried?: number };
+
+/** Waits up to waitMs for the "telegram" lease; throws LeaseBusyError if another instance keeps it. */
+async function takeLease(owner: string, waitMs: number) {
+  const deadline = Date.now() + waitMs;
+  while (!(await tryLease(LEASE, owner, LEASE_TTL))) {
+    if (Date.now() >= deadline) throw new LeaseBusyError(LEASE);
+    await sleep(400 + Math.random() * 400);
+  }
+}
+
+/**
+ * Takes the lease, connects, and keeps the client until close() is called; then disconnects and releases.
+ * If the lease can't be renewed (another instance took it, or the store is unreachable for a while),
+ * the client is closed at once and its users get an error.
+ * The lease is released only once the client and all its connections are closed; if closing doesn't
+ * finish in time, the lease is left to run out instead, so no other instance connects meanwhile.
+ */
+function openShared(waitMs: number): Shared {
+  let close!: () => void;
+  const closeSignal = new Promise<void>((r) => (close = r));
+  let markReady!: (c: TelegramClient) => void;
+  let fail!: (e: unknown) => void;
+  const ready = new Promise<TelegramClient>((res, rej) => {
+    markReady = res;
+    fail = rej;
+  });
+  ready.catch(() => {}); // the users see it; don't report it as unhandled
+  let markLost!: (e: Error) => void;
+  const lost = new Promise<never>((_, rej) => (markLost = rej));
+  lost.catch(() => {});
+  const s: Shared = { users: 0, ready, lost, close, closed: Promise.resolve() };
+  // This instance's previous client must be fully gone before a new one uses the key.
+  const previous = G.__tgClosing;
+  // A unique owner: each connection takes the lease for itself, even within this instance.
+  const owner = randomUUID();
+  s.closed = (async () => {
+    await previous;
+    await takeLease(owner, waitMs);
+    let held = true;
+    let renewedAt = Date.now();
+    const lose = (why: string) => {
+      if (!held) return;
+      held = false;
+      console.error("[telegram account] lost the Telegram lease:", why);
+      markLost(new Error("Lost hold of the Telegram connection. Try again."));
+      close();
+    };
+    const renew = setInterval(() => {
+      tryLease(LEASE, owner, LEASE_TTL).then(
+        (ok) => {
+          if (ok) renewedAt = Date.now();
+          else lose("another instance took it");
+        },
+        () => {
+          if (Date.now() - renewedAt > LEASE_TTL / 2) lose("couldn't renew it");
+        },
+      );
+    }, RENEW_EVERY);
+    let clean = true;
+    try {
+      const sealed = (await getMeta(SESSION_KEY)) as string | undefined;
+      const session = unseal(sealed);
+      if (!session) throw new Error(NOT_CONNECTED);
+      s.sealed = sealed;
+      const client = newClient(session);
+      // A connect that's still running when we give up may finish later: then the lease must not be released early.
+      let settled = false;
+      try {
+        const connecting = client.connect().finally(() => (settled = true));
+        if (!(await withTimeout(connecting, CONNECT_MS, "Connecting to Telegram"))) throw new Error("Couldn't reach Telegram. Try again in a moment.");
+        markReady(client);
+        await closeSignal;
+      } finally {
+        // Disconnected before the lease is released, so the next holder never overlaps with us.
+        clean = (await destroyQuietly(client)) && settled;
+      }
+    } finally {
+      clearInterval(renew);
+      if (!clean) console.error("[telegram account] the connection didn't close in time; leaving the lease to run out");
+      else if (held) await releaseLease(LEASE, owner).catch(() => {});
+    }
+  })().catch((e) => {
+    if (G.__tgShared === s) G.__tgShared = undefined;
+    fail(e);
+  });
+  return s;
+}
+
+/**
+ * Runs fn with a connected client. Waits up to waitMs for another instance to finish with the account
+ * (then throws TelegramBusyError); fn is cut off after timeoutMs (ctx.aborted is then set, and the client
+ * is closed for good before the lease goes). The connection is closed as soon as the last user in this
+ * instance is done.
+ */
+async function withTelegram<T>(
+  fn: (client: TelegramClient, ctx: Ctx) => Promise<T>,
+  { waitMs = 15_000, timeoutMs = 30_000, what = "Telegram" }: { waitMs?: number; timeoutMs?: number; what?: string } = {},
+): Promise<T> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    let s = G.__tgShared;
+    if (!s) {
+      s = G.__tgShared = openShared(Math.max(0, deadline - Date.now()));
+      G.__tgClosing = s.closed;
+    }
+    s.users++;
+    const ctx: Ctx = { aborted: false };
+    try {
+      const client = await s.ready;
+      ctx.sealed = s.sealed;
+      // `lost` may be missing on a connection opened by an older version of this file (hot reload).
+      return await withTimeout(Promise.race([fn(client, ctx), s.lost ?? new Promise<never>(() => {})]), timeoutMs, what);
+    } catch (e) {
+      if (e instanceof LeaseBusyError && !(e instanceof TelegramBusyError)) {
+        // We may have joined a connection that waited less than we're willing to: try once more on our own time.
+        if (Date.now() < deadline) continue;
+        throw new TelegramBusyError();
+      }
+      await noteError(e, s.sealed);
+      throw e;
+    } finally {
+      ctx.aborted = true;
+      if (--s.users === 0) {
+        if (G.__tgShared === s) G.__tgShared = undefined;
+        s.close();
+        await s.closed;
+      }
+    }
+  }
+}
+
+const hasSession = async () => Boolean(await getMeta(SESSION_KEY));
 
 /* ---------- peers ---------- */
 
 /*
  * Telegram needs an access hash (a per-account key) to send to a user or channel, not just its id.
- * GramJS only keeps those in memory, so they're lost on restart and missing for chats that weren't
- * in the startup sync. We save them (they're not secret on their own) as messages arrive.
+ * A fresh connection knows none of them, so we save them (they're not secret on their own) as chats are seen.
  */
 
-function rememberPeer(peerId: string, e: unknown) {
+type Known = Record<string, string | number>;
+
+/** Saves a chat's access key. `known`: the saved keys, already loaded (a sync passes them to save lookups). */
+async function rememberPeer(peerId: string, e: unknown, known?: Known) {
   let v: string | undefined;
   if (e instanceof Api.User && e.accessHash) v = `user:${e.id}:${e.accessHash}`;
   else if (e instanceof Api.Channel && e.accessHash) v = `channel:${e.id}:${e.accessHash}`;
   else if (e instanceof Api.Chat) v = `chat:${e.id}`;
-  if (v && getMeta(`tgu.peer:${peerId}`) !== v) setMeta(`tgu.peer:${peerId}`, v);
+  if (!v) return;
+  const current = known ? known[PEER + peerId] : await getMeta(PEER + peerId);
+  if (current === v) return;
+  await setMeta(PEER + peerId, v);
+  if (known) known[PEER + peerId] = v;
 }
 
-function savedPeer(peerId: string): Api.TypeInputPeer | null {
-  const v = getMeta(`tgu.peer:${peerId}`) as string | undefined;
+async function savedPeer(peerId: string): Promise<Api.TypeInputPeer | null> {
+  const v = (await getMeta(PEER + peerId)) as string | undefined;
   if (!v) return null;
   const [type, id, hash] = v.split(":");
   const big = helpers.returnBigInt;
@@ -274,26 +521,38 @@ function savedPeer(peerId: string): Api.TypeInputPeer | null {
   return null;
 }
 
-const g2 = globalThis as unknown as { __tgDeepSync?: Promise<void> };
-
-/** Fills in a chat's real name if it was saved before Telegram told us who it was. */
-function fixTitle(peerId: string, entity: unknown) {
-  const conv = getConversation(`telegram:u${peerId}`);
-  if (!conv || (conv.title !== "Telegram chat" && conv.subtitle)) return;
-  const info = entityInfo(entity);
-  if (info.title === "Telegram chat") return;
-  Object.assign(conv, { title: info.title, subtitle: info.subtitle });
-  putConversation(conv);
-  publish({ type: "conversation", conversation: conv });
+/** Turns a chat id into something Telegram accepts: saved key → this connection's cache → one wider dialog pass. */
+async function resolvePeer(client: TelegramClient, peerId: string): Promise<Api.TypeInputPeer> {
+  const saved = await savedPeer(peerId);
+  if (saved) return saved;
+  const cached = client._entityCache.get(peerId) as Api.TypeInputPeer | undefined;
+  if (cached) return cached;
+  // Last resort: load more chats (this also saves their keys).
+  const known = await metaWithPrefix(PEER);
+  for (const d of await client.getDialogs({ limit: 200 })) if (d.id && d.entity) await rememberPeer(d.id.toString(), d.entity, known);
+  const again = await savedPeer(peerId);
+  if (again) return again;
+  throw new Error("Telegram doesn't let this account message that person yet. Open the chat once in the Telegram app, then try again.");
 }
 
-/* ---------- chat photos ---------- */
+/* ---------- chat names and photos ---------- */
+
+function entityInfo(e: unknown): { title: string; subtitle: string; group: boolean } {
+  if (e instanceof Api.User) {
+    if (e.self) return { title: "Saved Messages", subtitle: "Your cloud chat", group: false };
+    const name = [e.firstName, e.lastName].filter(Boolean).join(" ").trim();
+    return { title: name || (e.username ? `@${e.username}` : e.phone ? `+${e.phone}` : "Deleted account"), subtitle: e.bot ? "Bot" : e.username ? `@${e.username}` : "Private chat", group: false };
+  }
+  if (e instanceof Api.Channel) return { title: e.title, subtitle: e.broadcast ? "Channel" : "Group", group: !e.broadcast };
+  if (e instanceof Api.Chat) return { title: e.title, subtitle: "Group", group: true };
+  return { title: "Telegram chat", subtitle: "", group: false };
+}
 
 /** The chat's current photo (id + the data center it lives on), or null when it has none. */
 function chatPhoto(entity: unknown): { id: string; dc: number } | null {
   if (entity instanceof Api.User && entity.self) return null; // "Saved Messages" keeps its own look
   const p = (entity as { photo?: unknown } | undefined)?.photo;
-  if (p instanceof Api.UserProfilePhoto || p instanceof Api.ChatPhoto) return { id: p.photoId.toString(), dc: p.dcId };
+  if ((p instanceof Api.UserProfilePhoto || p instanceof Api.ChatPhoto) && validDc(p.dcId)) return { id: p.photoId.toString(), dc: p.dcId };
   return null;
 }
 
@@ -314,83 +573,53 @@ function photoUrl(peerId: string, entity: unknown): string | undefined {
   return p ? `/api/telegram/avatar?peer=${encodeURIComponent(peerId)}&photo=${p.id}&dc=${p.dc}` : undefined;
 }
 
-/** Keeps a stored chat's photo in step with Telegram: adds, changes or clears it. */
-function fixAvatar(peerId: string, entity: unknown) {
-  if (!photoTrusted(entity)) return; // keep what we have
-  const conv = getConversation(`telegram:u${peerId}`);
-  if (!conv) return;
-  const url = photoUrl(peerId, entity);
-  if (conv.avatarUrl === url) return;
-  conv.avatarUrl = url;
-  putConversation(conv);
-  publish({ type: "conversation", conversation: conv });
+const photoIdOf = (url?: string) => /[?&]photo=(\d+)/.exec(url ?? "")?.[1];
+
+/** Brings a stored chat's name (if it was a placeholder) and photo in line with Telegram. Returns what changed. */
+function reconcile(conv: Conversation, peerId: string, entity: unknown): { changed: boolean; oldPhoto?: string } {
+  let changed = false;
+  let oldPhoto: string | undefined;
+  if (entity && (conv.title === "Telegram chat" || !conv.subtitle)) {
+    const info = entityInfo(entity);
+    if (info.title !== "Telegram chat" && (conv.title !== info.title || conv.subtitle !== info.subtitle)) {
+      Object.assign(conv, { title: info.title, subtitle: info.subtitle });
+      changed = true;
+    }
+  }
+  if (photoTrusted(entity)) {
+    const url = photoUrl(peerId, entity);
+    if (conv.avatarUrl !== url) {
+      oldPhoto = photoIdOf(conv.avatarUrl);
+      conv.avatarUrl = url;
+      changed = true;
+    }
+  }
+  return { changed, oldPhoto };
 }
 
 /**
- * Downloads a chat's small (160×160) photo, or null when Telegram has no bytes for it.
- * Throws while the account isn't connected (e.g. just after a restart), so callers can retry later.
- * No deadline here: the caller (lib/tg-avatars.ts) applies one to the whole lookup + download.
+ * Applies name/photo/unread changes to a stored chat and tells open inboxes.
+ * `hint`: a copy read earlier; when it shows nothing would change, the chat isn't read again.
  */
-export async function downloadChatPhoto(peerId: string, photoId: string, dcId: number): Promise<Buffer | null> {
-  const client = S.client;
-  if (!client?.connected) throw new Error("Telegram account not connected yet");
-  const peer = await resolvePeer(peerId);
-  const data = await client.downloadFile(new Api.InputPeerPhotoFileLocation({ peer, photoId: helpers.returnBigInt(photoId), big: false }), { dcId });
-  return Buffer.isBuffer(data) && data.length ? data : null;
-}
-
-/** Loads up to 500 chats to learn their access keys and names. At most once a minute. */
-function deepSync(): Promise<void> {
-  const client = S.client;
-  if (!client) return Promise.resolve();
-  g2.__tgDeepSync ??= (async () => {
-    for (const d of await client.getDialogs({ limit: 500 })) {
-      if (!d.id || !d.entity) continue;
-      rememberPeer(d.id.toString(), d.entity);
-      fixTitle(d.id.toString(), d.entity);
-      fixAvatar(d.id.toString(), d.entity);
-    }
-  })()
-    .catch((e) => console.error("[telegram account] deep sync failed:", errCode(e)))
-    .finally(() => setTimeout(() => (g2.__tgDeepSync = undefined), 60_000));
-  return g2.__tgDeepSync;
-}
-
-/** Turns a chat id into something Telegram accepts, trying: memory → saved key → a wider dialog sync. */
-async function resolvePeer(peerId: string): Promise<Api.TypeInputPeer> {
-  const client = S.client;
-  if (!client) throw new Error("Your Telegram account isn't connected. Sign in again in Settings.");
-  try {
-    return await client.getInputEntity(peerId);
-  } catch {
-    /* not in GramJS's memory cache */
+async function refreshConversation(peerId: string, entity: unknown, unread?: number, hint?: Conversation) {
+  const id = `telegram:u${peerId}`;
+  if (hint) {
+    const probe = { ...hint };
+    if (!reconcile(probe, peerId, entity).changed && (unread == null || probe.unread === unread)) return;
   }
-  const saved = savedPeer(peerId);
-  if (saved) return saved;
-
-  // Last resort: load many more chats (this also fills the cache and saves their keys).
-  await deepSync();
-  try {
-    return await client.getInputEntity(peerId);
-  } catch {
-    const again = savedPeer(peerId);
-    if (again) return again;
-    throw new Error("Telegram doesn't let this account message that person yet. Open the chat once in the Telegram app, then try again.");
-  }
+  // Read it fresh: a message may have arrived since the hint was read.
+  const conv = await getConversation(id);
+  if (!conv) return;
+  const { changed, oldPhoto } = reconcile(conv, peerId, entity);
+  const unreadChanged = unread != null && conv.unread !== unread;
+  if (unreadChanged) conv.unread = unread;
+  if (!changed && !unreadChanged) return;
+  await putConversation(conv);
+  await publish({ type: "conversation", conversation: conv });
+  if (oldPhoto && oldPhoto !== photoIdOf(conv.avatarUrl)) await dropAvatar(peerId, oldPhoto).catch(() => {});
 }
 
 /* ---------- messages ---------- */
-
-function entityInfo(e: unknown): { title: string; subtitle: string; group: boolean } {
-  if (e instanceof Api.User) {
-    if (e.self) return { title: "Saved Messages", subtitle: "Your cloud chat", group: false };
-    const name = [e.firstName, e.lastName].filter(Boolean).join(" ").trim();
-    return { title: name || (e.username ? `@${e.username}` : e.phone ? `+${e.phone}` : "Deleted account"), subtitle: e.bot ? "Bot" : e.username ? `@${e.username}` : "Private chat", group: false };
-  }
-  if (e instanceof Api.Channel) return { title: e.title, subtitle: e.broadcast ? "Channel" : "Group", group: !e.broadcast };
-  if (e instanceof Api.Chat) return { title: e.title, subtitle: "Group", group: true };
-  return { title: "Telegram chat", subtitle: "", group: false };
-}
 
 export const telegramMediaUrl = (peerId: string, msgId: number | string) => `/api/telegram/media?peer=${encodeURIComponent(peerId)}&id=${msgId}`;
 
@@ -431,20 +660,19 @@ function attachmentsOf(msg: Api.Message, peerId: string): Attachment[] {
   return a;
 }
 
-async function ingestMessage(msg: Api.Message, opts: { countUnread: boolean; chat?: unknown }) {
+/** Stores one message (a duplicate is dropped by ingest). Returns ingest's result: null when nothing was added. */
+async function ingestMessage(msg: Api.Message, opts: { chat?: unknown; known?: Known }) {
   if (!(msg instanceof Api.Message)) return null; // skip service messages (joins, pins…)
   const peerId = utils.getPeerId(msg.peerId);
   const chat = opts.chat ?? (await msg.getChat().catch(() => undefined));
-  rememberPeer(peerId, chat);
-  // Telegram sometimes sends a message without the sender's details: look them up in the background.
-  if (!chat && !getMeta(`tgu.peer:${peerId}`)) void deepSync();
+  await rememberPeer(peerId, chat, opts.known);
   const info = entityInfo(chat);
   let senderName: string | undefined;
   if (info.group && !msg.out) {
     const sender = await msg.getSender().catch(() => undefined);
     senderName = sender ? entityInfo(sender).title : undefined;
   }
-  const result = ingest({
+  return await ingest({
     platform: "telegram",
     source: "user",
     chatId: peerId,
@@ -457,75 +685,245 @@ async function ingestMessage(msg: Api.Message, opts: { countUnread: boolean; cha
     text: msg.message ?? "",
     attachments: attachmentsOf(msg, peerId),
     at: msg.date * 1000,
-    countUnread: opts.countUnread,
+    // Unread counts come from Telegram itself (the dialog's count), set by the caller.
+    countUnread: false,
   });
-  fixAvatar(peerId, chat); // also clears a photo the chat no longer has
-  return result;
 }
 
-async function onNewMessage(e: NewMessageEvent) {
-  try {
-    await ingestMessage(e.message, { countUnread: true });
-  } catch (err) {
-    console.error("[telegram account] message failed:", errWhere(err));
+/** Highest Telegram message id stored for a chat (to continue from it), or 0. */
+async function lastStoredId(convId: string): Promise<number> {
+  let max = 0;
+  for (const m of await listMessages(convId, 20)) {
+    const id = Number(/:(\d+)$/.exec(m.externalId ?? "")?.[1] ?? 0);
+    if (id > max) max = id;
   }
+  return max;
 }
 
-/** Imports your most recent chats (last message + unread count) and fills GramJS's id cache. */
-async function syncDialogs() {
-  const client = S.client;
-  if (!client) return;
-  const dialogs = await client.getDialogs({ limit: 60 });
-  for (const d of dialogs) {
-    if (d.id && d.entity) {
-      rememberPeer(d.id.toString(), d.entity);
-      fixTitle(d.id.toString(), d.entity);
-      fixAvatar(d.id.toString(), d.entity);
-    }
-    if (!d.message || !d.id) continue;
-    const r = await ingestMessage(d.message, { countUnread: false, chat: d.entity });
-    const id = `telegram:u${d.id.toString()}`;
-    const conv = getConversation(id);
-    if (conv && conv.unread !== d.unreadCount) {
-      conv.unread = d.unreadCount;
-      putConversation(conv);
-      if (!r) publish({ type: "conversation", conversation: conv });
-    }
-  }
-  publish({ type: "reset" });
-}
+/** Messages loaded the first time a chat is opened. */
+const HISTORY = 50;
 
 /** Loads the last 50 messages of a chat the first time it's opened. */
 export async function loadHistory(conv: Conversation) {
-  const client = S.client;
   const key = `tgu.hist:${conv.id}`;
-  if (!client || getMeta(key)) return;
-  const peer = await resolvePeer(conv.externalId);
-  const msgs = await client.getMessages(peer, { limit: 50 });
-  const chat = await client.getEntity(peer).catch(() => undefined);
-  for (const m of [...msgs].reverse()) await ingestMessage(m, { countUnread: false, chat });
-  setMeta(key, 1);
+  if (!(await hasSession()) || (await getMeta(key))) return;
+  await withTelegram(
+    async (client, ctx) => {
+      const peer = await resolvePeer(client, conv.externalId);
+      const msgs = await client.getMessages(peer, { limit: HISTORY });
+      const chat = await client.getEntity(peer).catch(() => undefined);
+      for (const m of [...msgs].reverse()) {
+        if (ctx.aborted) return;
+        await ingestMessage(m, { chat });
+      }
+      if (chat) await refreshConversation(conv.externalId, chat);
+      // Move the sync's starting point only when these reach back to it (or are the whole chat). Past a
+      // gap it stays put, so the sync fills the gap in, oldest first, instead of skipping it.
+      const newest = msgs[0]?.id ?? 0;
+      const oldest = msgs[msgs.length - 1]?.id ?? 0;
+      const top = Number((await getMeta(TOP + conv.externalId)) ?? 0);
+      if (newest > top && (!top || msgs.length < HISTORY || oldest <= top + 1)) await setMeta(TOP + conv.externalId, newest);
+    },
+    { what: "Loading the chat from Telegram" },
+  );
+  await setMeta(key, 1);
 }
 
-export async function sendTelegramUser(peerId: string, text: string) {
-  const client = S.client;
-  if (!client) throw new Error("Your Telegram account isn't connected. Sign in again in Settings.");
-  // parseMode false: send the text exactly as typed (GramJS would otherwise read it as markdown).
-  const m = await client.sendMessage(await resolvePeer(peerId), { message: text, parseMode: false });
-  return `${peerId}:${m.id}`;
+/* ---------- sync ---------- */
+
+/** Most chats whose new messages are fetched in one sync; the rest wait for the next one. */
+const MAX_FETCHES = 15;
+/** New messages fetched per chat per sync (one request); a busier chat catches up over the next syncs. */
+const FETCH_LIMIT = 100;
+/** Chat photos downloaded per sync. */
+const MAX_PHOTOS = 15;
+/** A chat photo download that takes longer is given up (and not retried for a while). */
+const PHOTO_MS = 15_000;
+/** A pending "read" for a chat the sync no longer sees is dropped after this. */
+const READ_PENDING_MAX_AGE = 24 * 3600_000;
+
+async function syncBody(client: TelegramClient, until: number, ctx: Ctx) {
+  const firstRun = (await getMeta(SYNC_LAST)) == null;
+  const [convList, known, tops, pendingReads] = await Promise.all([listConversations(), metaWithPrefix(PEER), metaWithPrefix(TOP), metaWithPrefix(READ_PENDING)]);
+  const convs = new Map(convList.map((c) => [c.id, c]));
+  let fetches = 0;
+  let checkedAt = Date.now();
+  /** False once time is up, the caller gave up, or the account was signed out (or in again) meanwhile: don't bring its chats back. */
+  const carryOn = async () => {
+    if (ctx.aborted || Date.now() > until) return false;
+    if (Date.now() - checkedAt > 2_000) {
+      if ((await getMeta(SESSION_KEY)) !== ctx.sealed) return false;
+      checkedAt = Date.now();
+    }
+    return true;
+  };
+
+  for (const d of await client.getDialogs({ limit: 60 })) {
+    if (!d.id) continue;
+    if (!(await carryOn())) break;
+    const peerId = d.id.toString();
+    const id = `telegram:u${peerId}`;
+    if (d.entity) await rememberPeer(peerId, d.entity, known);
+
+    const top = d.message?.id ?? 0;
+    let seen = Number(tops[TOP + peerId] ?? 0);
+    // A chat stored before message ids were tracked: continue from its newest stored message.
+    if (!seen && convs.has(id)) seen = await lastStoredId(id);
+    let ingested = false;
+    if (d.message && top > seen) {
+      if (!seen) {
+        // A chat new to the inbox: just its last message; opening it loads the history.
+        ingested = Boolean(await ingestMessage(d.message, { chat: d.entity, known }));
+        await setMeta(TOP + peerId, top);
+      } else if (fetches < MAX_FETCHES) {
+        fetches++;
+        // Oldest first from the last one seen, so a chat with more new messages than one fetch catches up
+        // over several syncs instead of losing the ones in the middle.
+        const msgs = await client.getMessages(d.inputEntity, { minId: seen, reverse: true, limit: FETCH_LIMIT });
+        let last = seen;
+        for (const m of msgs) {
+          if (m.id <= last) continue;
+          if (ctx.aborted) break;
+          if (await ingestMessage(m, { chat: d.entity, known })) ingested = true;
+          last = m.id;
+        }
+        // Up to the newest message actually stored. None at all above `seen`: they were deleted, nothing to get.
+        await setMeta(TOP + peerId, msgs.length ? last : top);
+      }
+    }
+
+    let unread: number | undefined = d.unreadCount;
+    const pending = pendingReads[READ_PENDING + peerId];
+    if (pending != null) {
+      // Read in the inbox while Telegram couldn't be told: tell it now, up to the message that was read then.
+      const upTo = Number(String(pending).split(":")[0]) || 0;
+      try {
+        await client.markAsRead(d.inputEntity, upTo || undefined);
+        await deleteMeta(READ_PENDING + peerId);
+        // Messages that came after it are unread; Telegram's count is right again from the next sync.
+        unread = upTo && top > upTo ? undefined : 0;
+      } catch (e) {
+        if (floodSeconds(e)) throw e;
+        unread = undefined; // keep it read here; tried again next sync
+      }
+    }
+    if (ingested || convs.has(id)) await refreshConversation(peerId, d.entity, unread, ingested ? undefined : convs.get(id));
+  }
+
+  // Chat photos that browsers asked for (see lib/tg-avatars.ts).
+  for (const w of await wantedAvatars(MAX_PHOTOS)) {
+    if (!(await carryOn())) break;
+    try {
+      const peer = (await savedPeer(w.peer)) ?? (client._entityCache.get(w.peer) as Api.TypeInputPeer | undefined);
+      if (!peer) {
+        await avatarMissing(w.peer, w.photo);
+        continue;
+      }
+      const loc = new Api.InputPeerPhotoFileLocation({ peer, photoId: helpers.returnBigInt(w.photo), big: false });
+      // Each photo has its own deadline, so one that hangs can't hold up the others.
+      const data = await withTimeout(client.downloadFile(loc, { dcId: w.dc }), PHOTO_MS, "Downloading a chat photo");
+      if (Buffer.isBuffer(data) && data.length) await storeAvatar(w.peer, w.photo, data);
+      else await avatarMissing(w.peer, w.photo);
+    } catch (e) {
+      // Whatever went wrong, stop asking for this photo for a while (its entry is removed), so it can't
+      // come back in every sync. Telegram's 400s (PHOTO_INVALID, CHANNEL_PRIVATE…) just mean "no photo".
+      await avatarMissing(w.peer, w.photo).catch(() => {});
+      if (floodSeconds(e)) throw e; // stop; noteError records the wait
+      if ((e as { code?: unknown })?.code !== 400) console.error("[telegram account] chat photo not available:", errCode(e));
+    }
+  }
+
+  // Pending reads of chats no longer among the recent ones: give up on them after a day.
+  for (const [k, v] of Object.entries(pendingReads)) {
+    const at = Number(String(v).split(":")[1]) || 0;
+    if (Date.now() - at > READ_PENDING_MAX_AGE) await deleteMeta(k);
+  }
+
+  // The first sync of a new sign-in brings many chats at once: have inboxes reload.
+  if (firstRun && !ctx.aborted && (await getMeta(SESSION_KEY)) === ctx.sealed) await publish({ type: "reset" });
 }
 
-export async function markReadTelegramUser(peerId: string) {
-  if (!S.client) return;
-  await resolvePeer(peerId)
-    .then((peer) => S.client!.markAsRead(peer))
-    .catch(() => {});
+/**
+ * Imports new messages, unread counts, names and photos of your recent chats.
+ * Throttled: does nothing if a sync ran in the last ~20 s, one is running, another instance is using
+ * the account, or Telegram asked us to wait. Never throws.
+ * Worst case ≈ DESTROY_MS + CONNECT_MS + 70 s + DESTROY_MS (callers' maxDuration must allow it).
+ */
+export async function syncTelegram(): Promise<void> {
+  // Every inbox poll and chat photo asks; check the shared store at most every few seconds per instance.
+  if (G.__tgSyncing || Date.now() - (G.__tgSyncTried ?? 0) < 3_000) return;
+  G.__tgSyncing = true;
+  G.__tgSyncTried = Date.now();
+  try {
+    await loadSettings();
+    if (!telegramUserAvailable() || !(await hasSession())) return;
+    const flood = await kvGet<number>(FLOOD_KEY);
+    if (flood && flood > Date.now()) return;
+    // Atomic, so only one instance per interval gets past here.
+    if ((await kvIncr(SYNC_MARK, SYNC_EVERY)) !== 1) return;
+    const sealed = await withTelegram(
+      async (client, ctx) => {
+        await syncBody(client, Date.now() + 50_000, ctx);
+        return ctx.sealed;
+      },
+      { waitMs: 0, timeoutMs: 70_000, what: "Syncing Telegram" },
+    );
+    // Signed out (or in again) meanwhile: this sync wasn't of the current account.
+    if ((await getMeta(SESSION_KEY)) !== sealed) return;
+    await setMeta(SYNC_LAST, Date.now());
+    await deleteMeta(SYNC_ERROR);
+  } catch (e) {
+    if (e instanceof LeaseBusyError) return; // another instance is using the account; a later poll syncs
+    console.error("[telegram account] sync failed:", errWhere(e));
+    await setMeta(SYNC_ERROR, friendly(e)).catch(() => {});
+  } finally {
+    G.__tgSyncing = false;
+  }
 }
 
-/** Sends a photo, voice message or file from your account (as you). */
-export async function sendTelegramUserFile(peerId: string, f: OutgoingFile, caption: string) {
-  const client = S.client;
-  if (!client) throw new Error("Your Telegram account isn't connected. Sign in again in Settings.");
+/* ---------- sending ---------- */
+
+export async function sendTelegramUser(peerId: string, text: string): Promise<string> {
+  return withTelegram(
+    async (client) => {
+      // parseMode false: send the text exactly as typed (GramJS would otherwise read it as markdown).
+      const m = await client.sendMessage(await resolvePeer(client, peerId), { message: text, parseMode: false });
+      return `${peerId}:${m.id}`;
+    },
+    { what: "Sending to Telegram" },
+  );
+}
+
+/**
+ * Marks a chat read on Telegram too. Best effort: never throws. If Telegram can't be told now (e.g. another
+ * instance is busy with the account), the next sync does it, so the chat doesn't turn unread again.
+ */
+export async function markReadTelegramUser(peerId: string): Promise<void> {
+  try {
+    if (!(await hasSession())) return;
+    await withTelegram(
+      async (client) => {
+        await client.markAsRead(await resolvePeer(client, peerId));
+      },
+      { waitMs: 10_000, timeoutMs: 15_000, what: "Marking read" },
+    );
+    await deleteMeta(READ_PENDING + peerId);
+  } catch {
+    try {
+      // Up to the newest message the inbox had then: newer ones the user hasn't seen stay unread.
+      const upTo = Number((await getMeta(TOP + peerId)) ?? 0) || 0;
+      await setMeta(READ_PENDING + peerId, `${upTo}:${Date.now()}`);
+    } catch {
+      /* the chat just stays unread in the Telegram app */
+    }
+  }
+}
+
+/**
+ * Sends a photo, voice message or file from your account (as you).
+ * Worst case ≈ DESTROY_MS + 15 s wait + CONNECT_MS + 180 s + DESTROY_MS ≈ 230 s: the calling route needs maxDuration 300.
+ */
+export async function sendTelegramUserFile(peerId: string, f: OutgoingFile, caption: string): Promise<string> {
   const kind = attachmentKind(f);
   const seconds = Math.max(1, Math.round(f.duration ?? 0));
   // GramJS can't read a file's length or size itself. Without them Telegram shows a 0:00, 1×1 player,
@@ -539,47 +937,52 @@ export async function sendTelegramUserFile(peerId: string, f: OutgoingFile, capt
       : music
         ? [new Api.DocumentAttributeAudio({ duration: seconds, title: f.name.replace(/\.[^.]+$/, "") })]
         : undefined;
-  const m = await client.sendFile(await resolvePeer(peerId), {
-    file: new CustomFile(f.name, f.data.length, "", f.data),
-    caption,
-    parseMode: false,
-    // Big images and GIFs as files: as photos they'd be flattened or refused (photo limit 10 MB).
-    forceDocument:
-      kind === "file" ||
-      f.mime === "image/gif" ||
-      (kind === "image" && f.data.length > 10 * 1024 * 1024) ||
-      (kind === "video" && !playableVideo) ||
-      (kind === "audio" && !f.voice && !music),
-    voiceNote: f.voice,
-    supportsStreaming: Boolean(playableVideo),
-    attributes,
-    workers: 2,
-  });
-  return `${peerId}:${m.id}`;
+  return withTelegram(
+    async (client) => {
+      const m = await client.sendFile(await resolvePeer(client, peerId), {
+        file: new CustomFile(f.name, f.data.length, "", f.data),
+        caption,
+        parseMode: false,
+        // Big images and GIFs as files: as photos they'd be flattened or refused (photo limit 10 MB).
+        forceDocument:
+          kind === "file" ||
+          f.mime === "image/gif" ||
+          (kind === "image" && f.data.length > 10 * 1024 * 1024) ||
+          (kind === "video" && !playableVideo) ||
+          (kind === "audio" && !f.voice && !music),
+        voiceNote: f.voice,
+        supportsStreaming: Boolean(playableVideo),
+        attributes,
+        workers: 2,
+      });
+      return `${peerId}:${m.id}`;
+    },
+    // Up to 50 MB goes up to Telegram from here.
+    { timeoutMs: 180_000, what: "Sending the file to Telegram" },
+  );
 }
 
-/** A message's photo, video, voice, audio or file (up to 50 MB), or null if it has none. */
+/**
+ * A message's photo, video, voice, audio or file (up to 50 MB), or null if it has none.
+ * Throws TelegramBusyError when another instance holds the account for more than ~20 s.
+ * Worst case ≈ DESTROY_MS + 20 s wait + CONNECT_MS + 95 s + DESTROY_MS ≈ 150 s, plus storing the file.
+ */
 export async function downloadMessageMedia(peerId: string, id: number): Promise<{ data: Buffer; mime: string; name: string } | null | "too-large"> {
-  const client = S.client;
-  if (!client) return null;
-  const [msg] = await client.getMessages(await resolvePeer(peerId), { ids: [id] });
-  if (!msg?.media || msg.sticker) return null;
-  if (!msg.photo && !msg.document) return null;
-  if (msg.file?.size != null && Number(msg.file.size) > MAX_UPLOAD_BYTES) return "too-large";
-  const data = await client.downloadMedia(msg, {});
-  if (!Buffer.isBuffer(data) || !data.length) return null;
-  if (msg.photo) return { data, mime: "image/jpeg", name: `photo-${id}.jpg` };
-  const mime = msg.file?.mimeType || "application/octet-stream";
-  const ext = mime.split("/")[1]?.split(";")[0]?.replace(/[^a-z0-9]/g, "") || "bin";
-  return { data, mime, name: (msg.file?.name as string | undefined) || `${msg.voice ? "voice" : "file"}-${id}.${ext}` };
-}
-
-function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms);
-  });
-  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+  return withTelegram(
+    async (client) => {
+      const [msg] = await client.getMessages(await resolvePeer(client, peerId), { ids: [id] });
+      if (!msg?.media || msg.sticker) return null;
+      if (!msg.photo && !msg.document) return null;
+      if (msg.file?.size != null && Number(msg.file.size) > MAX_UPLOAD_BYTES) return "too-large";
+      const data = await client.downloadMedia(msg, {});
+      if (!Buffer.isBuffer(data) || !data.length) return null;
+      if (msg.photo) return { data, mime: "image/jpeg", name: `photo-${id}.jpg` };
+      const mime = msg.file?.mimeType || "application/octet-stream";
+      const ext = mime.split("/")[1]?.split(";")[0]?.replace(/[^a-z0-9]/g, "") || "bin";
+      return { data, mime, name: (msg.file?.name as string | undefined) || `${msg.voice ? "voice" : "file"}-${id}.${ext}` };
+    },
+    { waitMs: 20_000, timeoutMs: 95_000, what: "Downloading from Telegram" },
+  );
 }
 
 /**
@@ -588,19 +991,320 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * so each step is capped. Bio and photo are best effort: a failure there leaves them out.
  */
 export async function telegramProfile(): Promise<{ name: string; username?: string; bio?: string; photo?: Buffer } | null> {
-  const client = S.client;
-  if (!client) return null;
-  const me = (await withTimeout(client.getMe(), 10_000, "Reading your Telegram account")) as Api.User;
-  const full = await withTimeout(client.invoke(new Api.users.GetFullUser({ id: "me" })), 8_000, "Reading your bio").catch(() => null);
-  let photo: Buffer | undefined;
-  if (me.photo && !(me.photo instanceof Api.UserProfilePhotoEmpty)) {
-    const data = await withTimeout(client.downloadProfilePhoto(me, { isBig: true }), 12_000, "Downloading your photo").catch(() => undefined);
-    if (Buffer.isBuffer(data) && data.length) photo = data;
+  if (!(await hasSession())) return null;
+  return withTelegram(
+    async (client) => {
+      const me = (await withTimeout(client.getMe(), 10_000, "Reading your Telegram account")) as Api.User;
+      const full = await withTimeout(client.invoke(new Api.users.GetFullUser({ id: "me" })), 8_000, "Reading your bio").catch(() => null);
+      let photo: Buffer | undefined;
+      if (me.photo && !(me.photo instanceof Api.UserProfilePhotoEmpty)) {
+        const data = await withTimeout(client.downloadProfilePhoto(me, { isBig: true }), 12_000, "Downloading your photo").catch(() => undefined);
+        if (Buffer.isBuffer(data) && data.length) photo = data;
+      }
+      return {
+        name: [me.firstName, me.lastName].filter(Boolean).join(" ") || me.username || "",
+        username: me.username ?? undefined,
+        bio: full?.fullUser.about || undefined,
+        photo,
+      };
+    },
+    { timeoutMs: 35_000, what: "Reading your Telegram profile" },
+  );
+}
+
+/* ---------- account ---------- */
+
+/**
+ * Signs the app out of Telegram, then removes the account's chats here.
+ * Nothing is removed unless Telegram took the sign-out or the session is already gone: if another
+ * instance is busy with the account, or Telegram can't be reached, this throws and the user tries again.
+ */
+export async function logoutTelegramUser(): Promise<void> {
+  if (telegramUserAvailable() && (await hasSession())) {
+    try {
+      await withTelegram(
+        async (client) => {
+          await client.invoke(new Api.auth.LogOut());
+          // Removed while we still hold the account, so no sync can start with it any more.
+          await deleteMeta(SESSION_KEY);
+        },
+        { waitMs: 25_000, timeoutMs: 10_000, what: "Signing out" },
+      );
+    } catch (e) {
+      if (e instanceof LeaseBusyError) throw new TelegramBusyError("Telegram is busy with another request, so you weren't signed out. Try again in a moment.");
+      // A session Telegram already ended was removed by noteError: nothing left to sign out.
+      if (await hasSession()) {
+        console.error("[telegram account] sign-out failed:", errWhere(e));
+        throw new Error("Couldn't reach Telegram to sign out, so nothing was changed. Try again in a moment.");
+      }
+    }
   }
+  await Promise.all([
+    deleteMeta(SESSION_KEY),
+    deleteMeta(ME_KEY),
+    deleteMeta(OWNER_KEY),
+    deleteMeta(ERROR_KEY),
+    deleteMeta(SYNC_LAST),
+    deleteMeta(SYNC_ERROR),
+    kvDel(LOGIN_KEY),
+  ]);
+  for (const conv of await listConversations()) if (conv.platform === "telegram" && conv.source === "user") await deleteConversation(conv.id);
+  for (const prefix of ["tgu.hist:", PEER, TOP, READ_PENDING, "tg.wantAvatar:"]) await deleteMeta(prefix, true);
+  await publish({ type: "reset" });
+}
+
+type AppStatusTelegramUser = PlatformStatus & { available: boolean; login: TelegramLoginState; ownerId?: string; lastSync?: number; syncError?: string };
+
+/** Read from the store (not from a live connection, which no instance keeps). */
+export async function telegramUserStatus(): Promise<AppStatusTelegramUser> {
+  const available = telegramUserAvailable();
+  const [session, me, error, ownerId, login, lastSync, syncError] = await Promise.all([
+    getMeta(SESSION_KEY),
+    getMeta(ME_KEY),
+    getMeta(ERROR_KEY),
+    telegramOwner(),
+    readLogin().then(publicLogin),
+    getMeta(SYNC_LAST),
+    getMeta(SYNC_ERROR),
+  ]);
+  const connected = available && Boolean(session);
   return {
-    name: [me.firstName, me.lastName].filter(Boolean).join(" ") || me.username || "",
-    username: me.username ?? undefined,
-    bio: full?.fullUser.about || undefined,
-    photo,
+    available,
+    configured: connected,
+    connected,
+    account: me as string | undefined,
+    mode: "account",
+    error: connected ? undefined : (error as string | undefined),
+    login,
+    ownerId,
+    lastSync: lastSync as number | undefined,
+    syncError: connected ? (syncError as string | undefined) : undefined,
   };
+}
+
+/* ---------- sign-in ---------- */
+
+/*
+ * Each step is its own request, possibly on another instance, so the progress is kept in the shared
+ * store (kv "tg.login", 10 minutes): the not-yet-signed-in session (sealed), phoneCodeHash, QR token…
+ * Each request reconnects with that session, does one step and disconnects.
+ * Sign-in doesn't take the "telegram" lease: it's a different key, not yet authorized.
+ * Worst case of one step ≈ CONNECT_MS + 30 s + DESTROY_MS + a few store calls ≈ 60 s.
+ */
+
+const LOGIN_KEY = "tg.login";
+const LOGIN_TTL = 10 * 60_000;
+/** kv: a QR check ran recently (each check is a fresh connection). */
+const LOGIN_CHECK = "tg.login.check";
+const QR_CHECK_EVERY = 3_000;
+
+interface LoginDoc {
+  /** Changes on every start, so a cancelled or restarted sign-in's late results are dropped. */
+  run: string;
+  step: "qr" | "code" | "password" | "error" | "done";
+  method: "qr" | "phone";
+  phone?: string;
+  /** Sealed StringSession of the sign-in connection. */
+  session: string;
+  phoneCodeHash?: string;
+  /** base64url */
+  qrToken?: string;
+  qrExpires?: number;
+  passwordHint?: string;
+  error?: string;
+  ownerId?: string;
+  /** Display name, once signed in. */
+  me?: string;
+}
+
+const readLogin = () => kvGet<LoginDoc>(LOGIN_KEY);
+
+/**
+ * Runs a read-check-write of the sign-in progress as one step across instances (a short lock), so a
+ * cancel or restart can't be overwritten or undone by an older step finishing at the same moment.
+ */
+async function lockLogin<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await withLease("telegram-login-doc", fn, { ttlMs: 15_000, waitMs: 10_000, owner: randomUUID() });
+  } catch (e) {
+    if (e instanceof LeaseBusyError) throw new Error("Telegram sign-in is busy. Try again in a moment.");
+    throw e;
+  }
+}
+
+/** Saves the sign-in progress unless it was cancelled or restarted meanwhile. */
+function writeLogin(doc: LoginDoc): Promise<boolean> {
+  return lockLogin(async () => {
+    if ((await readLogin())?.run !== doc.run) return false;
+    await kvSet(LOGIN_KEY, doc, LOGIN_TTL);
+    return true;
+  });
+}
+
+async function publicLogin(doc: LoginDoc | undefined): Promise<TelegramLoginState> {
+  if (!doc) return { step: "idle" };
+  const s: TelegramLoginState = { step: doc.step, method: doc.method, phone: doc.phone, passwordHint: doc.passwordHint, error: doc.error };
+  if (doc.step === "qr" && doc.qrToken) {
+    s.qrSvg = await QRCode.toString(`tg://login?token=${doc.qrToken}`, { type: "svg", margin: 1 });
+    s.qrExpires = doc.qrExpires;
+  }
+  return s;
+}
+
+const sessionOf = (client: TelegramClient) => seal(client.session.save() as unknown as string);
+const b64 = (b: Buffer) => Buffer.from(b).toString("base64url");
+
+/** Connects with a sign-in session (empty = a new key), runs one step, always disconnects. */
+async function withLoginClient<T>(sealed: string | undefined, fn: (client: TelegramClient) => Promise<T>): Promise<T> {
+  const session = sealed ? unseal(sealed) : "";
+  if (session == null) throw new Error("This sign-in expired. Start again.");
+  const client = newClient(session);
+  try {
+    await withTimeout(client.connect(), CONNECT_MS, "Connecting to Telegram");
+    return await withTimeout(fn(client), 30_000, "Telegram sign-in");
+  } finally {
+    await destroyQuietly(client);
+  }
+}
+
+const exportToken = (client: TelegramClient) => client.invoke(new Api.auth.ExportLoginToken({ apiId: apiId(), apiHash: apiHash(), exceptIds: [] }));
+
+/** Telegram accepted the sign-in: note who we are. The session is saved by complete(), once disconnected. */
+async function signedIn(client: TelegramClient, doc: LoginDoc, auth: Api.auth.TypeAuthorization): Promise<LoginDoc> {
+  // Never sign up (GramJS would register a new account here with a made-up name).
+  if (auth instanceof Api.auth.AuthorizationSignUpRequired) return { ...doc, step: "error", error: FRIENDLY.PHONE_NUMBER_UNOCCUPIED };
+  const me = (await client.getMe()) as Api.User;
+  const name = [me.firstName, me.lastName].filter(Boolean).join(" ") + (me.username ? ` (@${me.username})` : me.phone ? ` (+${me.phone})` : "");
+  return { ...doc, step: "done", session: sessionOf(client), me: name, error: undefined };
+}
+
+/** What a failed step leads to: the password step, another try, or the end of this sign-in. */
+async function afterError(client: TelegramClient, doc: LoginDoc, err: unknown): Promise<LoginDoc> {
+  const code = errCode(err);
+  if (code === "SESSION_PASSWORD_NEEDED") {
+    const pw = await client.invoke(new Api.account.GetPassword());
+    // Saved after any data center switch: the password step must use the same key.
+    return { ...doc, step: "password", session: sessionOf(client), passwordHint: pw.hint || undefined, error: undefined };
+  }
+  // Wrong code/password, or not a Telegram answer at all (network): stay on this step and try again.
+  if (RETRY.has(code) || !(err as { errorMessage?: string })?.errorMessage) return { ...doc, error: friendly(err) };
+  return { ...doc, step: "error", error: friendly(err) };
+}
+
+/** Stores the new session (after its sign-in connection is closed) and ends the sign-in. */
+async function complete(doc: LoginDoc): Promise<TelegramLoginState> {
+  const done = await lockLogin(async () => {
+    if ((await readLogin())?.run !== doc.run) return false; // cancelled or restarted meanwhile
+    await setMeta(SESSION_KEY, doc.session);
+    if (doc.ownerId) await setMeta(OWNER_KEY, doc.ownerId);
+    else await deleteMeta(OWNER_KEY);
+    if (doc.me) await setMeta(ME_KEY, doc.me);
+    // A fresh start: the first sync runs at the next inbox poll and has inboxes reload.
+    await Promise.all([deleteMeta(ERROR_KEY), deleteMeta(SYNC_LAST), deleteMeta(SYNC_ERROR), kvDel(SYNC_MARK), kvDel(FLOOD_KEY), kvDel(LOGIN_KEY)]);
+    return true;
+  });
+  if (!done) return publicLogin(await readLogin());
+  G.__tgSyncTried = 0;
+  console.log("[telegram account] connected as", doc.me);
+  return { step: "done" };
+}
+
+/** Saves the next step (or completes the sign-in) and returns what the page shows. */
+async function advance(next: LoginDoc): Promise<TelegramLoginState> {
+  if (next.step === "done") return complete(next);
+  if (!(await writeLogin(next))) return publicLogin(await readLogin());
+  return publicLogin(next);
+}
+
+/**
+ * Current sign-in step. While a QR code is shown, also checks (at most every few seconds) whether it
+ * was scanned. Returns step "done" once signed in.
+ */
+export async function loginState(): Promise<TelegramLoginState> {
+  const doc = await readLogin();
+  if (doc?.step !== "qr" || (await kvIncr(LOGIN_CHECK, QR_CHECK_EVERY)) !== 1) return publicLogin(doc);
+  // One check at a time across instances (they'd share the sign-in key and may switch its data center).
+  const r = await tryWithLease("telegram-login", () => checkQr(doc), 45_000);
+  return r.ran ? r.value : publicLogin(doc);
+}
+
+async function checkQr(doc: LoginDoc): Promise<TelegramLoginState> {
+  const next = await withLoginClient(doc.session, async (client): Promise<LoginDoc> => {
+    try {
+      let r = await exportToken(client);
+      if (r instanceof Api.auth.LoginTokenMigrateTo) {
+        // Scanned, but the account lives on another data center: move there (a new key) and finish.
+        await client._switchDC(r.dcId);
+        r = await client.invoke(new Api.auth.ImportLoginToken({ token: r.token }));
+      }
+      if (r instanceof Api.auth.LoginTokenSuccess) return await signedIn(client, doc, r.authorization);
+      if (r instanceof Api.auth.LoginToken) {
+        // Keep showing the current code while it's valid: the phone may be scanning it right now.
+        if (doc.qrToken && (doc.qrExpires ?? 0) - Date.now() > 10_000) return doc;
+        return { ...doc, qrToken: b64(r.token), qrExpires: r.expires * 1000, error: undefined };
+      }
+      return doc;
+    } catch (e) {
+      return afterError(client, doc, e);
+    }
+  }).catch((e): LoginDoc => {
+    console.error("[telegram account] QR check failed:", errWhere(e));
+    return { ...doc, error: friendly(e) };
+  });
+  if (next === doc) return publicLogin(doc);
+  return advance(next);
+}
+
+/** ownerId: the app user signing in; recorded as the account's owner once sign-in succeeds. */
+export async function beginLogin(method: "qr" | "phone", phone?: string, ownerId?: string): Promise<TelegramLoginState> {
+  if (!telegramUserAvailable()) throw new Error("Set TELEGRAM_API_ID and TELEGRAM_API_HASH in Admin → API apps first.");
+  if (method === "phone" && !/^\+?[\d\s()-]{6,20}$/.test(phone ?? "")) throw new Error(FRIENDLY.PHONE_NUMBER_INVALID);
+  // Ends any earlier attempt: its late results no longer match a stored run.
+  await lockLogin(() => kvDel(LOGIN_KEY));
+  const run = randomUUID();
+  const cleanPhone = phone?.replace(/[\s()-]/g, "");
+  const doc = await withLoginClient(undefined, async (client): Promise<LoginDoc> => {
+    const base = { run, method, phone: method === "phone" ? cleanPhone : undefined, ownerId };
+    if (method === "qr") {
+      const t = await exportToken(client);
+      if (!(t instanceof Api.auth.LoginToken)) throw new Error("Telegram answered unexpectedly. Try again.");
+      return { ...base, step: "qr", session: sessionOf(client), qrToken: b64(t.token), qrExpires: t.expires * 1000 };
+    }
+    // invoke moves to the phone's data center by itself (PHONE_MIGRATE); the session is saved after that.
+    const sent = await client.invoke(new Api.auth.SendCode({ phoneNumber: cleanPhone!, apiId: apiId(), apiHash: apiHash(), settings: new Api.CodeSettings({}) }));
+    if (!(sent instanceof Api.auth.SentCode)) throw new Error("Telegram answered unexpectedly. Try again.");
+    return { ...base, step: "code", session: sessionOf(client), phoneCodeHash: sent.phoneCodeHash };
+  }).catch((e) => {
+    console.error("[telegram account] sign-in start failed:", errWhere(e));
+    throw new Error(friendly(e));
+  });
+  await lockLogin(() => kvSet(LOGIN_KEY, doc, LOGIN_TTL));
+  return publicLogin(doc);
+}
+
+export async function submitLogin(kind: "code" | "password", value: string): Promise<TelegramLoginState> {
+  const doc = await readLogin();
+  if (!doc || doc.step !== kind) throw new Error("Telegram isn't waiting for that right now.");
+  const next = await withLoginClient(doc.session, async (client): Promise<LoginDoc> => {
+    try {
+      const auth =
+        kind === "code"
+          ? await client.invoke(new Api.auth.SignIn({ phoneNumber: doc.phone!, phoneCodeHash: doc.phoneCodeHash!, phoneCode: value.trim() }))
+          : // The password challenge is single-use, so it's fetched in the same request that answers it.
+            await client.invoke(new Api.auth.CheckPassword({ password: await srp.computeCheck(await client.invoke(new Api.account.GetPassword()), value) }));
+      return await signedIn(client, doc, auth);
+    } catch (e) {
+      return afterError(client, doc, e);
+    }
+  }).catch((e): LoginDoc => {
+    // Couldn't reach Telegram: stay on this step so it can be tried again.
+    console.error("[telegram account] sign-in step failed:", errWhere(e));
+    return { ...doc, error: friendly(e) };
+  });
+  return advance(next);
+}
+
+export async function cancelLogin(): Promise<TelegramLoginState> {
+  await lockLogin(() => kvDel(LOGIN_KEY));
+  return { step: "idle" };
 }

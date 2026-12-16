@@ -1,12 +1,16 @@
 import { requireUser } from "@/lib/auth";
+import { deleteFile, readFile, usingBlob } from "@/lib/files";
 import { webmOpusToOgg } from "@/lib/ogg";
 import { loadHistory, telegramMediaUrl } from "@/lib/platforms/telegram-user";
 import { sendToConversation } from "@/lib/send";
 import { getConversation, listMessages } from "@/lib/store";
-import { MAX_UPLOAD_BYTES, cleanFileName, type OutgoingFile } from "@/lib/uploads";
+import { INCOMING_PATH, MAX_UPLOAD_BYTES, cleanFileName, type OutgoingFile } from "@/lib/uploads";
 import type { Message } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+// Sending a large file to Telegram or Facebook can take a while (waiting for the Telegram connection,
+// then the upload). 300 s is the most Vercel Hobby allows; a cut-off send could stay "sending" for good.
+export const maxDuration = 300;
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -16,13 +20,13 @@ export async function GET(_req: Request, ctx: Ctx) {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
   const id = decodeURIComponent((await ctx.params).id);
-  const conv = getConversation(id);
+  const conv = await getConversation(id);
   if (!conv) return Response.json({ error: "Not found" }, { status: 404 });
   if (conv.platform === "telegram" && conv.source === "user") {
     await loadHistory(conv).catch((e) => console.error("[telegram account] history:", (e as Error).message));
-    return Response.json(listMessages(id).map(withMediaLinks));
+    return Response.json((await listMessages(id)).map(withMediaLinks));
   }
-  return Response.json(listMessages(id));
+  return Response.json(await listMessages(id));
 }
 
 /** Messages saved before media links existed: point their files at the Telegram media route. */
@@ -39,52 +43,122 @@ function withMediaLinks(m: Message): Message {
   };
 }
 
+/** Vercel turns away request bodies over 4.5 MB, so there bigger files go through Blob storage. */
+const FORM_LIMIT_ON_BLOB = 4 * 1024 * 1024;
+const TOO_BIG = "Files can be up to 50 MB.";
+
+/** A file the browser already put in Blob storage (see /api/uploads). */
+interface UploadRef {
+  pathname: string;
+  name: string;
+  mime: string;
+  size: number;
+  voice?: boolean;
+  duration?: number;
+  width?: number;
+  height?: number;
+}
+
+function validUpload(u: unknown): u is UploadRef {
+  const x = u as Partial<UploadRef> | null;
+  return (
+    typeof x === "object" &&
+    x !== null &&
+    typeof x.pathname === "string" &&
+    INCOMING_PATH.test(x.pathname) &&
+    typeof x.name === "string" &&
+    typeof x.mime === "string" &&
+    typeof x.size === "number"
+  );
+}
+
+/** The browser's placeholder id for this message: a retry with the same id doesn't send twice. */
+function clientIdOf(v: unknown): string | undefined {
+  return typeof v === "string" && /^[A-Za-z0-9_.:-]{1,100}$/.test(v) ? v : undefined;
+}
+
 /**
- * Send a reply. JSON { text } for text, or multipart form data with
- * text (caption, optional), file, and for recorded voice messages voice=1 and duration (seconds).
+ * Send a reply. Three forms:
+ * - JSON { text } for text only;
+ * - JSON { text, upload: { pathname, name, mime, size, voice?, duration?, width?, height? } } for a file
+ *   the browser uploaded to Blob storage first (on Vercel);
+ * - multipart form data with text (caption, optional), file, and for recorded voice messages
+ *   voice=1 and duration (seconds); also width/height for videos (on one machine).
+ * Each may carry clientId (the browser's placeholder id; a field in the form): a retry with the same
+ * clientId answers with the message sent the first time instead of sending it again.
+ * Answers { message, conversation }, or { error }.
  */
 export async function POST(req: Request, ctx: Ctx) {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
   const id = decodeURIComponent((await ctx.params).id);
 
-  let text = "";
-  let file: OutgoingFile | undefined;
   if ((req.headers.get("content-type") ?? "").startsWith("multipart/form-data")) {
     const declared = Number(req.headers.get("content-length") ?? 0);
-    if (declared > MAX_UPLOAD_BYTES + 64 * 1024) return bad("Files can be up to 50 MB.", 413);
+    if (usingBlob() && declared > FORM_LIMIT_ON_BLOB) return bad("That file is too large to send this way. Reload the page and try again.", 413);
+    if (declared > MAX_UPLOAD_BYTES + 64 * 1024) return bad(TOO_BIG, 413);
     const form = await req.formData().catch(() => null);
     if (!form) return bad("The upload didn't arrive completely. Try again.");
-    text = String(form.get("text") ?? "").trim();
+    const text = String(form.get("text") ?? "").trim();
     const f = form.get("file");
+    let file: OutgoingFile | undefined;
     if (f instanceof File) {
       if (!f.size) return bad("That file is empty.");
-      if (f.size > MAX_UPLOAD_BYTES) return bad("Files can be up to 50 MB.", 413);
-      const prepared = await prepareFile(f, form.get("voice") === "1", Number(form.get("duration")), Number(form.get("width")), Number(form.get("height")));
+      if (f.size > MAX_UPLOAD_BYTES) return bad(TOO_BIG, 413);
+      const prepared = prepareFile(
+        { data: Buffer.from(await f.arrayBuffer()), name: f.name, mime: f.type },
+        form.get("voice") === "1",
+        Number(form.get("duration")),
+        Number(form.get("width")),
+        Number(form.get("height")),
+      );
       if (typeof prepared === "string") return bad(prepared);
       file = prepared;
     }
-  } else {
-    const b = (await req.json().catch(() => ({}))) as { text?: string };
-    text = b.text?.trim() ?? "";
+    return send(id, text, file, clientIdOf(form.get("clientId")));
   }
 
+  const b = (await req.json().catch(() => ({}))) as { text?: unknown; upload?: unknown; clientId?: unknown };
+  const text = typeof b.text === "string" ? b.text.trim() : "";
+  const clientId = clientIdOf(b.clientId);
+  if (b.upload === undefined || b.upload === null) return send(id, text, undefined, clientId);
+
+  if (!usingBlob()) return bad("File uploads go through the message form here.");
+  if (!validUpload(b.upload)) return bad("The upload wasn't described correctly. Try again.");
+  const u = b.upload;
+  // The incoming copy is only needed for this send (a copy is kept under uploads/), so it goes either way.
+  try {
+    if (u.size > MAX_UPLOAD_BYTES) return bad(TOO_BIG, 413);
+    const data = await readFile(u.pathname);
+    if (!data) return bad("The upload wasn't found. Try sending the file again.");
+    if (!data.length) return bad("That file is empty.");
+    if (data.length > MAX_UPLOAD_BYTES) return bad(TOO_BIG, 413);
+    const prepared = prepareFile({ data, name: u.name, mime: u.mime }, u.voice === true, Number(u.duration), Number(u.width), Number(u.height));
+    if (typeof prepared === "string") return bad(prepared);
+    return await send(id, text, prepared, clientId);
+  } finally {
+    await deleteFile(u.pathname);
+  }
+}
+
+async function send(id: string, text: string, file?: OutgoingFile, clientId?: string): Promise<Response> {
   if (!text && !file) return bad("Message is empty");
   if (text.length > 4000) return bad("Message is too long (4000 max)");
   if (file && text.length > 1024) return bad("A caption can be up to 1024 characters.");
   try {
-    return Response.json(await sendToConversation(id, text, file));
+    return Response.json(await sendToConversation(id, text, file, { clientId }));
   } catch (e) {
-    return Response.json({ error: (e as Error).message }, { status: 404 });
+    const msg = (e as Error).message;
+    return bad(msg, msg === "Conversation not found" ? 404 : msg === "This message is already being sent." ? 409 : 500);
   }
 }
 
 /** A positive number up to max, or undefined. */
 const upTo = (n: number, max: number) => (Number.isFinite(n) && n > 0 && n <= max ? n : undefined);
 
-async function prepareFile(f: File, voice: boolean, duration: number, width: number, height: number): Promise<OutgoingFile | string> {
-  const data = Buffer.from(await f.arrayBuffer());
-  const mime = (f.type || "application/octet-stream").split(";")[0].trim().toLowerCase();
+function prepareFile(f: { data: Buffer; name: string; mime: string }, voice: boolean, duration: number, width: number, height: number): OutgoingFile | string {
+  const data = f.data;
+  const mime = (f.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
   const seconds = Number.isFinite(duration) && duration > 0 ? Math.min(duration, voice ? 3600 : 24 * 3600) : undefined;
   if (!voice) {
     const media = mime.startsWith("video/") || mime.startsWith("audio/");

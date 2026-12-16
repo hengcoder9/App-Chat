@@ -11,7 +11,7 @@ export async function GET(req: Request) {
   const platform = q.get("platform");
   const tz = Number(q.get("tz"));
   return Response.json(
-    computeStats({
+    await computeStats({
       days: Number(q.get("days")) || 30,
       platform: platform === "messenger" || platform === "telegram" ? platform : "all",
       includeSamples: q.get("samples") !== "0",

@@ -1,5 +1,7 @@
+import { after } from "next/server";
 import { publish } from "./events";
 import { ingest } from "./ingest";
+import { tryWithLease } from "./lock";
 import { deleteConversation, getConversation, getMeta, listConversations, setMeta } from "./store";
 import type { Platform } from "./types";
 import { cfg } from "./config";
@@ -34,34 +36,48 @@ const SEED: { platform: Platform; chatId: string; title: string; subtitle: strin
   ] },
 ];
 
-export function seedDemo() {
-  if (!demoEnabled() || getMeta("demo.seeded")) return;
-  setMeta("demo.seeded", 1);
-  const now = Date.now();
-  for (const c of SEED) {
-    c.msgs.forEach(([dir, text, ago], i) =>
-      ingest({
-        platform: c.platform,
-        chatId: c.chatId,
-        title: c.title,
-        subtitle: c.subtitle,
-        messageId: `${c.chatId}-${i}`,
-        direction: dir,
-        text,
-        at: now - ago * MIN,
-        demo: true,
-      }),
-    );
-  }
+/**
+ * Adds the sample chats once. Safe when several instances do it at the same time: one seeds (lease),
+ * the sample messages have fixed ids so repeats are dropped, and the "done" marker is set only after
+ * every chat is in, so a seed cut off halfway is finished by the next call.
+ */
+export async function seedDemo() {
+  if (!demoEnabled() || (await getMeta("demo.seeded"))) return;
+  await tryWithLease("demo-seed", async () => {
+    if (await getMeta("demo.seeded")) return;
+    const now = Date.now();
+    for (const c of SEED) {
+      for (const [i, [dir, text, ago]] of c.msgs.entries()) {
+        await ingest({
+          platform: c.platform,
+          chatId: c.chatId,
+          title: c.title,
+          subtitle: c.subtitle,
+          messageId: `${c.chatId}-${i}`,
+          direction: dir,
+          text,
+          at: now - ago * MIN,
+          demo: true,
+        });
+      }
+    }
+    await setMeta("demo.seeded", 1);
+  });
 }
 
 const REPLIES = ["Sounds good 👍", "Thanks for the quick reply!", "Ok, I'll let you know.", "Can you send more details?", "Perfect 🙌", "Haha, nice"];
 
-export function scheduleDemoReply(conversationId: string, _text: string) {
-  setTimeout(() => {
-    const c = getConversation(conversationId);
+/**
+ * A sample chat "answers" 1.5–3 s after you write. Runs after the response (after()),
+ * so it also completes on serverless, where a plain timer would be frozen with the function.
+ * Call it only while handling a request.
+ */
+export function scheduleDemoReply(conversationId: string) {
+  after(async () => {
+    await new Promise((r) => setTimeout(r, 1500 + Math.random() * 1500));
+    const c = await getConversation(conversationId);
     if (!c) return;
-    ingest({
+    await ingest({
       platform: c.platform,
       chatId: c.externalId,
       direction: "in",
@@ -69,11 +85,11 @@ export function scheduleDemoReply(conversationId: string, _text: string) {
       messageId: `demo-${Date.now()}`,
       senderName: c.subtitle === "Group" ? "Bopha" : undefined,
     });
-  }, 1500 + Math.random() * 1500);
+  });
 }
 
-export function simulateIncoming(platform: Platform) {
-  const candidates = listConversations().filter((c) => c.demo && c.platform === platform);
+export async function simulateIncoming(platform: Platform) {
+  const candidates = (await listConversations()).filter((c) => c.demo && c.platform === platform);
   const c = candidates[Math.floor(Math.random() * candidates.length)];
   if (!c) return null;
   return ingest({
@@ -86,8 +102,8 @@ export function simulateIncoming(platform: Platform) {
   });
 }
 
-export function clearDemo() {
-  for (const c of listConversations()) if (c.demo) deleteConversation(c.id);
-  setMeta("demo.seeded", 1);
-  publish({ type: "reset" });
+export async function clearDemo() {
+  for (const c of await listConversations()) if (c.demo) await deleteConversation(c.id);
+  await setMeta("demo.seeded", 1);
+  await publish({ type: "reset" });
 }

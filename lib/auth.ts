@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { cookies } from "next/headers";
 import { SESSION_COOKIE, createSessionToken, sessionCookie, verifySessionToken } from "./session";
-import { countUsers, findUserByEmail, getUser, listUsers, putUser } from "./store";
+import { loadSettings } from "./config";
+import { countUsers, findUserByEmail, getUser, kvDel, kvIncr, listUsers, putUser } from "./store";
 import type { SessionUser, User } from "./types";
 
 /* ---------- passwords (scrypt, built into Node) ---------- */
@@ -31,30 +32,46 @@ export function validatePassword(p: unknown): string | null {
 // Hash used to spend the same time when the email doesn't exist (avoids leaking which emails exist).
 const DUMMY_HASH = hashPassword(crypto.randomBytes(16).toString("hex"));
 
-/* ---------- login rate limit (in memory, per IP) ---------- */
+/* ---------- login rate limit (per IP / per email, shared by every instance) ---------- */
 
-const g = globalThis as unknown as { __loginAttempts?: Map<string, { n: number; until: number }> };
-const attempts = (g.__loginAttempts ??= new Map());
 const WINDOW_MS = 15 * 60_000;
 const MAX_ATTEMPTS = 10;
+const attemptKey = (key: string) => `loginfail:${key}`;
 
-export function loginBlocked(key: string): number {
-  const a = attempts.get(key);
-  if (!a || a.until < Date.now()) return 0;
-  return a.n >= MAX_ATTEMPTS ? Math.ceil((a.until - Date.now()) / 60_000) : 0;
+/**
+ * Counts a password attempt for each key, atomically, before the password is checked (so a burst of
+ * parallel requests can't all slip under the limit). Returns true when any key is over the limit.
+ * Call clearAttempts after a correct password.
+ */
+export async function countAttempt(keys: string[]): Promise<boolean> {
+  const counts = await Promise.all(keys.map((k) => kvIncr(attemptKey(k), WINDOW_MS)));
+  return counts.some((n) => n > MAX_ATTEMPTS);
 }
 
-export function recordFailure(key: string) {
-  const a = attempts.get(key);
-  if (!a || a.until < Date.now()) attempts.set(key, { n: 1, until: Date.now() + WINDOW_MS });
-  else a.n++;
+export async function clearAttempts(keys: string[]): Promise<void> {
+  await Promise.all(keys.map((k) => kvDel(attemptKey(k))));
 }
+
+export const TOO_MANY_ATTEMPTS = "Too many attempts. Try again in 15 minutes.";
 
 /* ---------- users ---------- */
 
-/** Accounts made before roles existed: the oldest one is the admin. */
+/** Every account has a role once migrateRoles has run (see getCurrentUser). */
 export function roleOf(u: User): "admin" | "member" {
-  return u.role ?? (listUsers()[0]?.id === u.id ? "admin" : "member");
+  return u.role ?? "member";
+}
+
+/**
+ * Accounts made before roles existed have none: the oldest one is the admin, the rest members.
+ * Saves the role on each such account, once, so roleOf never needs the store.
+ */
+export async function migrateRoles() {
+  const users = await listUsers();
+  for (const [i, u] of users.entries()) {
+    if (u.role) continue;
+    u.role = i === 0 ? "admin" : "member";
+    await putUser(u);
+  }
 }
 
 export const avatarUrlOf = (u: User) => (u.avatar ? `/api/profile/avatar/${u.id}?v=${u.avatar.at}` : undefined);
@@ -68,18 +85,14 @@ export const toSessionUser = (u: User): SessionUser => ({
   avatarUrl: avatarUrlOf(u),
 });
 
-export function authenticate(email: string, password: string, rateKeys: string[]): User | null {
-  const user = findUserByEmail(email);
+/** The user when the email and password match, else null. Rate limiting: see countAttempt. */
+export async function authenticate(email: string, password: string): Promise<User | null> {
+  const user = await findUserByEmail(email);
   const ok = checkPassword(password, user?.passwordHash ?? DUMMY_HASH) && Boolean(user);
-  if (!ok) {
-    rateKeys.forEach(recordFailure);
-    return null;
-  }
-  rateKeys.forEach((k) => attempts.delete(k));
-  return user!;
+  return ok ? user! : null;
 }
 
-export function createUser(input: { email: string; name: string; password: string; role?: "admin" | "member" }): User {
+export async function createUser(input: { email: string; name: string; password: string; role?: "admin" | "member" }): Promise<User> {
   return putUser({
     id: crypto.randomUUID(),
     email: input.email.trim().toLowerCase(),
@@ -87,20 +100,26 @@ export function createUser(input: { email: string; name: string; password: strin
     passwordHash: hashPassword(input.password),
     sessionVersion: 1,
     createdAt: Date.now(),
-    role: input.role ?? (countUsers() === 0 ? "admin" : "member"),
+    role: input.role ?? ((await countUsers()) === 0 ? "admin" : "member"),
   });
 }
 
-export const needsSetup = () => countUsers() === 0;
+export const needsSetup = async () => (await countUsers()) === 0;
+
+/** Compares two strings in constant time (hashes first, so lengths don't leak either). */
+export function safeEqual(a: string, b: string): boolean {
+  const h = (x: string) => crypto.createHash("sha256").update(x).digest();
+  return crypto.timingSafeEqual(h(a), h(b));
+}
 
 /**
  * First-account setup is only allowed while no user exists, and only from this machine
  * (not through a tunnel/proxy) unless SETUP_CODE is set and given.
  */
-export function setupAllowed(req: Request, code?: string): boolean {
-  if (!needsSetup()) return false;
+export async function setupAllowed(req: Request, code?: string): Promise<boolean> {
+  if (!(await needsSetup())) return false;
   const setupCode = process.env.SETUP_CODE;
-  if (setupCode) return code === setupCode;
+  if (setupCode) return typeof code === "string" && safeEqual(code, setupCode);
   const host = (req.headers.get("host") ?? "").split(":")[0];
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(host);
   const proxied = req.headers.has("x-forwarded-host") && req.headers.get("x-forwarded-host")?.split(":")[0] !== host;
@@ -119,9 +138,15 @@ export async function endSession() {
 
 /** The signed-in user, or null. Also rejects tokens from before a password change. */
 export async function getCurrentUser(): Promise<SessionUser | null> {
+  // Everything that checks the session may read settings next (cfg), so have them fresh.
+  await loadSettings();
   const p = verifySessionToken((await cookies()).get(SESSION_COOKIE)?.value);
   if (!p) return null;
-  const user = getUser(p.uid);
+  let user = await getUser(p.uid);
+  if (user && !user.role) {
+    await migrateRoles();
+    user = await getUser(p.uid);
+  }
   if (!user || user.sessionVersion !== p.v) return null;
   return toSessionUser(user);
 }
@@ -139,14 +164,14 @@ export async function requireAdmin(): Promise<SessionUser | Response> {
   return u;
 }
 
-export function changePassword(userId: string, current: string, next: string): string | null {
-  const user = getUser(userId);
+export async function changePassword(userId: string, current: string, next: string): Promise<string | null> {
+  const user = await getUser(userId);
   if (!user || !checkPassword(current, user.passwordHash)) return "Current password is wrong.";
   const bad = validatePassword(next);
   if (bad) return bad;
   user.passwordHash = hashPassword(next);
   user.sessionVersion++; // signs out every other device
-  putUser(user);
+  await putUser(user);
   return null;
 }
 

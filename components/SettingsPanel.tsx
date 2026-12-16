@@ -9,19 +9,33 @@ import { UserAvatar, toAvatarDataUrl } from "./UserAvatar";
 
 export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserChange }: { user: SessionUser; status: AppStatus | null; flash?: string | null; onClose: () => void; onRefresh: () => void; onUserChange: (u: SessionUser) => void }) {
   const [busy, setBusy] = useState<string | null>(null);
+  const [sampleError, setSampleError] = useState<string | null>(null);
   const origin = status?.publicUrl?.replace(/\/$/, "") || (typeof window !== "undefined" ? window.location.origin : "");
 
-  async function simulate(platform: Platform) {
-    setBusy(platform);
-    await fetch("/api/demo", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ platform }) });
-    setBusy(null);
+  /** Runs a sample-chat action; the buttons come back even if the request fails. */
+  async function demoCall(which: string, init: RequestInit) {
+    setBusy(which);
+    setSampleError(null);
+    try {
+      const r = await fetch("/api/demo", init);
+      if (!r.ok) {
+        const j = (await r.json().catch(() => null)) as { error?: string } | null;
+        setSampleError(j?.error ?? `That didn't work (${r.status}). Try again.`);
+      }
+    } catch {
+      setSampleError("Couldn't reach the server. Check your connection.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function simulate(platform: Platform) {
+    return demoCall(platform, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ platform }) });
   }
 
   async function clearSamples() {
     if (!confirm("Remove all sample chats? Real chats are kept.")) return;
-    setBusy("clear");
-    await fetch("/api/demo", { method: "DELETE" });
-    setBusy(null);
+    await demoCall("clear", { method: "DELETE" });
   }
 
   return (
@@ -67,6 +81,7 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
                 <button disabled={!!busy} onClick={() => simulate("telegram")} className="rounded-lg bg-telegram px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">Simulate Telegram message</button>
                 <button disabled={!!busy} onClick={clearSamples} className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50">Remove sample chats</button>
               </div>
+              {sampleError && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{sampleError}</p>}
             </section>
           )}
         </div>
@@ -284,15 +299,23 @@ function ProfileForm({ user, canUseTelegram, onCancel, onSaved }: { user: Sessio
 function PasswordForm({ onCancel, onDone }: { onCancel: () => void; onDone: (m: { ok: boolean; text: string }) => void }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
+  const [busy, setBusy] = useState(false);
 
   async function change(e: React.FormEvent) {
     e.preventDefault();
-    const r = await fetch("/api/auth/password", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ current, next }) });
-    const j = (await r.json().catch(() => ({}))) as { error?: string };
-    onDone(r.ok ? { ok: true, text: "Password changed. Other devices were signed out." } : { ok: false, text: j.error ?? "Failed" });
-    if (r.ok) {
-      setCurrent("");
-      setNext("");
+    setBusy(true);
+    try {
+      const r = await fetch("/api/auth/password", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ current, next }) });
+      const j = (await r.json().catch(() => ({}))) as { error?: string };
+      onDone(r.ok ? { ok: true, text: "Password changed. Other devices were signed out." } : { ok: false, text: j.error ?? `Couldn't change the password (${r.status}).` });
+      if (r.ok) {
+        setCurrent("");
+        setNext("");
+      }
+    } catch {
+      onDone({ ok: false, text: "Couldn't reach the server. Check your connection." });
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -301,7 +324,7 @@ function PasswordForm({ onCancel, onDone }: { onCancel: () => void; onDone: (m: 
       <input className={input} type="password" placeholder="Current password" value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" required />
       <input className={input} type="password" placeholder="New password (8+ characters)" value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" minLength={8} required />
       <div className="flex gap-2">
-        <button className="rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-white">Save password</button>
+        <button disabled={busy} className="rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">{busy ? "Saving…" : "Save password"}</button>
         <button type="button" onClick={onCancel} className="rounded-lg px-3 py-1.5 text-xs text-muted hover:bg-paper">Cancel</button>
       </div>
     </form>

@@ -8,3 +8,4 @@ data/*.json
 data/avatars/
 data/uploads/
 data/media/
+.vercel

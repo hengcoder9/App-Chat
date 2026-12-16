@@ -1,48 +1,86 @@
 import { randomUUID } from "node:crypto";
+import { after } from "next/server";
 import { publish } from "./events";
 import { scheduleDemoReply } from "./demo";
-import { addMessage, getConversation, putConversation, updateMessage } from "./store";
+import { addMessage, getConversation, kvDel, kvIncr, listMessages, updateConversation, updateMessage } from "./store";
 import { previewText } from "./ingest";
 import { markSeenMessenger, sendMessenger, sendMessengerFile } from "./platforms/messenger";
 import { markReadTelegramUser, sendTelegramUser, sendTelegramUserFile } from "./platforms/telegram-user";
 import { sendTelegram, sendTelegramFile } from "./platforms/telegram";
 import { saveUpload, type OutgoingFile } from "./uploads";
-import type { Message } from "./types";
+import type { Conversation, Message } from "./types";
 
-/** Sends a reply (text, and optionally one file / voice message) through the conversation's platform. */
-export async function sendToConversation(conversationId: string, text: string, file?: OutgoingFile): Promise<Message> {
-  const conv = getConversation(conversationId);
+type WithClientId = Message & { clientId?: string };
+
+/** A message this browser already sent with that placeholder id (a retry after a lost answer). */
+async function sentBefore(conversationId: string, clientId: string): Promise<Message | undefined> {
+  return (await listMessages(conversationId, 100)).find((m) => (m as WithClientId).clientId === clientId);
+}
+
+/**
+ * Sends a reply (text, and optionally one file / voice message) through the conversation's platform.
+ * Returns the stored message (sent or failed) and the conversation as it is now.
+ * `clientId` (the browser's placeholder id) makes a retry return the first message instead of sending twice.
+ */
+export async function sendToConversation(
+  conversationId: string,
+  text: string,
+  file?: OutgoingFile,
+  opts: { clientId?: string } = {},
+): Promise<{ message: Message; conversation: Conversation }> {
+  const conv = await getConversation(conversationId);
   if (!conv) throw new Error("Conversation not found");
+  const { clientId } = opts;
 
   // Messenger has no captions: the file and the text are two messages there, so they are two here too
   // (each gets its own id and echo, and a failed text doesn't mark the delivered file as failed).
   if (file && text && conv.platform === "messenger" && !conv.demo) {
-    await sendToConversation(conversationId, "", file);
-    return sendToConversation(conversationId, text);
+    await sendToConversation(conversationId, "", file, { clientId: clientId && `${clientId}:file` });
+    return sendToConversation(conversationId, text, undefined, { clientId });
   }
 
-  // Keep a copy, so the chat can show what was sent (and play / open it).
-  const attachments = file ? [await saveUpload(file)] : undefined;
-  const message: Message = {
-    id: randomUUID(),
-    conversationId,
-    platform: conv.platform,
-    direction: "out",
-    text,
-    attachments,
-    at: Date.now(),
-    status: "sending",
-  };
-  addMessage(message);
-  Object.assign(conv, { lastText: previewText(text, attachments), lastAt: message.at, unread: 0 });
-  putConversation(conv);
-  publish({ type: "message", message, conversation: conv });
+  const claim = clientId ? `send:${conversationId}:${clientId}` : undefined;
+  if (clientId && claim) {
+    const prior = await sentBefore(conversationId, clientId);
+    if (prior) return { message: prior, conversation: conv };
+    // Two copies of the same request at once: only the first sends.
+    if ((await kvIncr(claim, 10 * 60_000)) > 1) throw new Error("This message is already being sent.");
+  }
 
+  let message: WithClientId;
+  let shown: Conversation | undefined;
+  try {
+    // Keep a copy, so the chat can show what was sent (and play / open it).
+    const attachments = file ? [await saveUpload(file)] : undefined;
+    message = {
+      id: randomUUID(),
+      conversationId,
+      platform: conv.platform,
+      direction: "out",
+      text,
+      attachments,
+      at: Date.now(),
+      status: "sending",
+      ...(clientId ? { clientId } : {}),
+    };
+    // Only the last message and unread change, atomically: a whole-conversation write would undo
+    // a title, photo or incoming message saved by another instance meanwhile (or bring back a deleted chat).
+    shown = await updateConversation(conversationId, { last: { at: message.at, text: previewText(text, attachments) }, set: { unread: 0 } });
+    if (!shown) throw new Error("Conversation not found");
+    await addMessage(message);
+  } catch (e) {
+    // Nothing was sent: let a retry with the same id go through.
+    if (claim) await kvDel(claim).catch(() => {});
+    throw e;
+  }
+  await publish({ type: "message", message, conversation: shown });
+
+  let patch: Partial<Message>;
   try {
     let externalId: string;
     if (conv.demo) {
       externalId = `demo-${message.id}`;
-      scheduleDemoReply(conv.id, text || "📎");
+      scheduleDemoReply(conv.id);
     } else if (file && conv.platform === "telegram") {
       externalId = conv.source === "user" ? await sendTelegramUserFile(conv.externalId, file, text) : await sendTelegramFile(conv.externalId, file, text);
     } else if (file) {
@@ -52,24 +90,35 @@ export async function sendToConversation(conversationId: string, text: string, f
     } else {
       externalId = await sendMessenger(conv.externalId, text, conv.accountId);
     }
-    Object.assign(message, updateMessage(conversationId, message.id, { status: "sent", externalId }));
+    patch = { status: "sent", externalId };
   } catch (e) {
-    Object.assign(message, updateMessage(conversationId, message.id, { status: "failed", error: (e as Error).message }));
+    patch = { status: "failed", error: (e as Error).message };
   }
-  publish({ type: "message", message, conversation: conv });
-  return message;
+  // The platform has the message now: a store hiccup here must not report a delivered message as failed
+  // (the browser would offer to send it again).
+  try {
+    message = (await updateMessage(conversationId, message.id, patch)) ?? { ...message, ...patch };
+  } catch (e) {
+    console.error("[send] couldn't save the send result:", (e as Error).message);
+    message = { ...message, ...patch };
+  }
+  // Read it again: an echo or a reply may have changed the conversation while we were sending.
+  const conversation = (await getConversation(conversationId).catch(() => undefined)) ?? shown;
+  await publish({ type: "message", message, conversation });
+  return { message, conversation };
 }
 
-export function markRead(conversationId: string) {
-  const conv = getConversation(conversationId);
+export async function markRead(conversationId: string): Promise<Conversation | undefined> {
+  const conv = await getConversation(conversationId);
   if (!conv || conv.unread === 0) return conv;
   // Also mark it read on the platform, so it doesn't stay unread in the native app.
+  // after(): the browser needn't wait for that, but it must still finish on serverless.
   if (!conv.demo) {
-    if (conv.platform === "telegram" && conv.source === "user") void markReadTelegramUser(conv.externalId);
-    if (conv.platform === "messenger") void markSeenMessenger(conv.externalId, conv.accountId);
+    if (conv.platform === "telegram" && conv.source === "user") after(() => markReadTelegramUser(conv.externalId));
+    if (conv.platform === "messenger") after(() => markSeenMessenger(conv.externalId, conv.accountId).catch(() => {}));
   }
-  conv.unread = 0;
-  putConversation(conv);
-  publish({ type: "conversation", conversation: conv });
-  return conv;
+  // Only unread changes: a message arriving meanwhile keeps its lastText/lastAt.
+  const updated = await updateConversation(conversationId, { set: { unread: 0 } });
+  if (updated) await publish({ type: "conversation", conversation: updated });
+  return updated;
 }

@@ -8,13 +8,13 @@ export async function POST(req: Request) {
   if (auth instanceof Response) return auth;
   if (!demoEnabled()) return Response.json({ error: "Demo mode is off" }, { status: 403 });
   const { platform } = (await req.json().catch(() => ({}))) as { platform?: Platform };
-  const r = simulateIncoming(platform === "messenger" ? "messenger" : "telegram");
+  const r = await simulateIncoming(platform === "messenger" ? "messenger" : "telegram");
   return r ? Response.json(r) : Response.json({ error: "No sample chats left" }, { status: 404 });
 }
 
 export async function DELETE() {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  clearDemo();
+  await clearDemo();
   return Response.json({ ok: true });
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppStatus, TelegramLoginState } from "@/lib/types";
 import { MessengerIcon, TelegramIcon } from "./icons";
 
@@ -22,25 +22,55 @@ export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["
   const [busy, setBusy] = useState(false);
 
   const active = ["starting", "qr", "code", "password"].includes(login.step);
+  /** Number of the latest sign-in request: an older answer arriving late must not change the step. */
+  const seqRef = useRef(0);
+  const busyRef = useRef(false);
 
   const post = useCallback(async (body: object) => {
+    const id = ++seqRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
-    const r = await fetch("/api/telegram/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = await r.json();
-    setBusy(false);
-    if (!r.ok) setError(j.error);
-    else setLogin(j);
+    try {
+      const r = await fetch("/api/telegram/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      if (r.status === 401) return void (window.location.href = "/login");
+      // A platform timeout or proxy error answers with a page, not JSON.
+      const j = (await r.json().catch(() => null)) as (TelegramLoginState & { error?: string }) | null;
+      if (id !== seqRef.current) return;
+      if (!r.ok || !j) setError(j?.error ?? (r.status === 504 ? "Telegram took too long to answer. Try again." : `Telegram sign-in failed (${r.status}). Try again.`));
+      else setLogin(j);
+    } catch {
+      if (id === seqRef.current) setError("Couldn't reach the server. Check your connection and try again.");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   }, []);
 
-  // Follow the sign-in while it's in progress.
+  // Follow the sign-in while it's in progress: one check at a time, none while a step is being sent.
   useEffect(() => {
     if (!active) return;
-    const t = setInterval(async () => {
-      const r = await fetch("/api/telegram/login");
-      if (r.ok) setLogin(await r.json());
-    }, 1200);
-    return () => clearInterval(t);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      if (!busyRef.current) {
+        const id = ++seqRef.current;
+        try {
+          const r = await fetch("/api/telegram/login");
+          const j = r.ok ? ((await r.json().catch(() => null)) as TelegramLoginState | null) : null;
+          if (j && !stopped && id === seqRef.current) setLogin(j);
+        } catch {
+          // A missed check is fine: the next one follows.
+        }
+      }
+      // Each check of a QR code is a fresh connection to Telegram, so not too often.
+      if (!stopped) timer = setTimeout(() => void check(), 2500);
+    };
+    timer = setTimeout(() => void check(), 2500);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [active]);
 
   useEffect(() => {
@@ -51,9 +81,22 @@ export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["
 
   async function signOutTelegram() {
     if (!confirm("Sign this app out of your Telegram account? Its chats will be removed from the inbox (nothing is deleted on Telegram).")) return;
-    await fetch("/api/telegram/account", { method: "DELETE" });
-    setLogin({ step: "idle" });
-    onChanged();
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await fetch("/api/telegram/account", { method: "DELETE" });
+      // e.g. Telegram is busy: nothing was signed out, so say so and keep the account shown.
+      if (!r.ok) {
+        const j = (await r.json().catch(() => null)) as { error?: string } | null;
+        return setError(j?.error ?? `Couldn't sign out (${r.status}). Try again.`);
+      }
+      setLogin({ step: "idle" });
+      onChanged();
+    } catch {
+      setError("Couldn't reach the server. Check your connection and try again.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -79,10 +122,13 @@ export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["
           <li>Come back here and sign in with a QR code or your phone number.</li>
         </ol>
       ) : s.connected ? (
-        <div className="mt-3 flex items-center justify-between gap-2">
-          <p className="text-xs text-muted">New messages arrive live. Replies are sent as you.</p>
-          <button onClick={signOutTelegram} className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50">Sign out</button>
-        </div>
+        <>
+          <div className="mt-3 flex items-center justify-between gap-2">
+            <p className="text-xs text-muted">New messages are fetched every few seconds while the inbox is open. Replies are sent as you.</p>
+            <button onClick={signOutTelegram} disabled={busy} className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-60">{busy ? "Signing out…" : "Sign out"}</button>
+          </div>
+          {error && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</p>}
+        </>
       ) : (
         <div className="mt-3">
           {!active && login.step !== "done" && (
@@ -161,9 +207,20 @@ export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["
 export function FacebookCard({ s, isAdmin, flash, webhook, onChanged }: { s?: AppStatus["messenger"]; isAdmin: boolean; flash?: string | null; webhook: string; onChanged: () => void }) {
   const ok = flash?.startsWith("ok:");
 
+  const [error, setError] = useState<string | null>(null);
+
   async function disconnect(id: string, name: string) {
     if (!confirm(`Disconnect ${name}? Its chats will be removed from the inbox.`)) return;
-    await fetch(`/api/messenger/pages/${encodeURIComponent(id)}`, { method: "DELETE" });
+    setError(null);
+    try {
+      const r = await fetch(`/api/messenger/pages/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!r.ok) {
+        const j = (await r.json().catch(() => null)) as { error?: string } | null;
+        setError(j?.error ?? `Couldn't disconnect ${name} (${r.status}). Try again.`);
+      }
+    } catch {
+      setError("Couldn't reach the server. Check your connection and try again.");
+    }
     onChanged();
   }
 
@@ -184,6 +241,7 @@ export function FacebookCard({ s, isAdmin, flash, webhook, onChanged }: { s?: Ap
         </p>
       )}
       {s?.error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{s.error}</p>}
+      {error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</p>}
 
       {!!s?.pages.length && (
         <ul className="mt-3 divide-y divide-line rounded-xl border border-line">

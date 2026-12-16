@@ -2,7 +2,7 @@ import { requireAdmin } from "@/lib/auth";
 import { SETTINGS, cfg, mask, settingSource, updateSettings, type SettingKey } from "@/lib/config";
 import { seedDemo } from "@/lib/demo";
 import { resetMessengerStatus } from "@/lib/platforms/messenger";
-import { startTelegram } from "@/lib/platforms/telegram";
+import { setupTelegramBot } from "@/lib/platforms/telegram";
 
 export const dynamic = "force-dynamic";
 
@@ -38,12 +38,15 @@ export async function PUT(req: Request) {
   const { changes } = (await req.json().catch(() => ({}))) as { changes?: Partial<Record<SettingKey, string | null>> };
   if (!changes || typeof changes !== "object") return Response.json({ error: "Nothing to save" }, { status: 400 });
 
-  const errors = updateSettings(changes);
+  const errors = await updateSettings(changes);
   if (Object.keys(errors).length) return Response.json({ errors }, { status: 400 });
 
   const keys = Object.keys(changes);
-  if (keys.some((k) => k.startsWith("TELEGRAM_BOT") || k === "TELEGRAM_MODE" || k === "TELEGRAM_WEBHOOK_SECRET" || k === "PUBLIC_URL")) void startTelegram();
+  if (keys.some((k) => k.startsWith("TELEGRAM_BOT") || k === "TELEGRAM_MODE" || k === "TELEGRAM_WEBHOOK_SECRET" || k === "PUBLIC_URL")) {
+    // The settings are saved either way; a problem here shows up in the bot's status.
+    await setupTelegramBot().catch((e) => console.error("[telegram] applying bot settings failed:", (e as Error).message));
+  }
   if (keys.some((k) => k.startsWith("MESSENGER_"))) resetMessengerStatus();
-  if (keys.includes("DEMO_MODE")) seedDemo();
+  if (keys.includes("DEMO_MODE")) await seedDemo();
   return Response.json(list());
 }

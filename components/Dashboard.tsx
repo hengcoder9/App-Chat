@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Stats, Totals } from "@/lib/stats";
 import type { Platform } from "@/lib/types";
 import { Icon, PlatformIcon, paths, platformName } from "./icons";
+import { useBlockFileDrop } from "./useBlockFileDrop";
 
 /* Series colours = the platform colours used everywhere else in the app (validated as a CVD-safe pair). */
 const SERIES: { key: Platform; color: string }[] = [
@@ -50,31 +51,101 @@ export default function Dashboard() {
   const [samples, setSamples] = useState(true);
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
+  useBlockFileDrop();
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    const q = new URLSearchParams({ days: String(days), platform, samples: samples ? "1" : "0", tz: String(new Date().getTimezoneOffset()) });
-    const r = await fetch(`/api/stats?${q}`);
-    if (r.status === 401) return void (window.location.href = "/login");
-    setStats(await r.json());
-    setLoading(false);
-  }, [days, platform, samples]);
+  /** Number of the latest request: only its answer is shown (an older one may arrive later). */
+  const reqRef = useRef(0);
+
+  /** quiet: a background refresh, which doesn't dim the page. */
+  const load = useCallback(
+    async (quiet = false) => {
+      const id = ++reqRef.current;
+      if (!quiet) setLoading(true);
+      try {
+        const q = new URLSearchParams({ days: String(days), platform, samples: samples ? "1" : "0", tz: String(new Date().getTimezoneOffset()) });
+        const r = await fetch(`/api/stats?${q}`);
+        if (r.status === 401) return void (window.location.href = "/login");
+        if (!r.ok) return;
+        const s = (await r.json()) as Stats;
+        if (id === reqRef.current) setStats(s);
+      } catch {
+        // Keep showing the last numbers; the next refresh tries again.
+      } finally {
+        if (id === reqRef.current) setLoading(false);
+      }
+    },
+    [days, platform, samples],
+  );
 
   useEffect(() => void load(), [load]);
 
-  // Refresh when new messages arrive.
+  // The refresh loop below always uses the current filters without restarting.
+  const loadRef = useRef(load);
   useEffect(() => {
-    const es = new EventSource("/api/events");
-    let t: ReturnType<typeof setTimeout>;
-    es.onmessage = () => {
-      clearTimeout(t);
-      t = setTimeout(() => void load(), 800);
-    };
-    return () => {
-      clearTimeout(t);
-      es.close();
-    };
+    loadRef.current = load;
   }, [load]);
+
+  // Refresh when something changes (the inbox's update feed is checked every few seconds), and every 30 s anyway.
+  useEffect(() => {
+    let stopped = false;
+    let running = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    let cursor: number | null = null;
+    let failures = 0;
+    let lastRefresh = Date.now();
+    const visible = () => document.visibilityState === "visible";
+
+    const refresh = () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => {
+        lastRefresh = Date.now();
+        void loadRef.current(true);
+      }, 800);
+    };
+
+    async function tick() {
+      if (running || stopped) return;
+      running = true;
+      clearTimeout(timer);
+      try {
+        const q = new URLSearchParams();
+        if (cursor !== null) q.set("since", String(cursor));
+        if (visible()) q.set("visible", "1");
+        const qs = q.toString();
+        const r = await fetch(`/api/updates${qs ? `?${qs}` : ""}`, { cache: "no-store" });
+        if (r.status === 401) return void (window.location.href = "/login");
+        if (!r.ok) throw new Error(`Updates failed (${r.status})`);
+        const u = (await r.json()) as { cursor: number; reset?: boolean; events?: unknown[] };
+        const changed = cursor !== null && (u.reset || (u.events?.length ?? 0) > 0);
+        cursor = u.cursor;
+        failures = 0;
+        if (changed) refresh();
+      } catch {
+        failures++;
+      } finally {
+        running = false;
+        if (!stopped) {
+          if (visible() && Date.now() - lastRefresh >= 30_000) refresh();
+          // Each check is a serverless call; the dashboard needn't be as quick as the inbox.
+          const base = visible() ? 10_000 : 60_000;
+          timer = setTimeout(() => void tick(), failures ? Math.min(60_000, base * 2 ** Math.min(failures, 4)) : base);
+        }
+      }
+    }
+
+    const wake = () => {
+      if (visible()) void tick();
+    };
+    void tick();
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      clearTimeout(debounce);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, []);
 
   const series = platform === "all" ? SERIES : SERIES.filter((s) => s.key === platform);
 

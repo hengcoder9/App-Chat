@@ -7,6 +7,6 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  seedDemo();
-  return Response.json(listConversations());
+  await seedDemo();
+  return Response.json(await listConversations());
 }

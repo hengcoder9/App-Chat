@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { publish } from "./events";
-import { addMessage, getConversation, listMessages, putConversation, updateMessage } from "./store";
+import { addMessage, getConversation, listMessages, updateConversation, updateMessage, type ConversationChange } from "./store";
 import type { Attachment, Conversation, Message, Platform } from "./types";
 
 export function conversationId(platform: Platform, externalId: string | number) {
@@ -45,11 +45,10 @@ export interface IncomingInput {
   countUnread?: boolean;
 }
 
-/** Stores a message coming from a platform (or sent by us) and notifies open browsers. */
-export function ingest(input: IncomingInput): { message: Message; conversation: Conversation } | null {
+/** Stores a message coming from a platform (or sent by us) and records the change for open inboxes. */
+export async function ingest(input: IncomingInput): Promise<{ message: Message; conversation: Conversation } | null> {
   const id = input.source === "user" ? conversationId(input.platform, `u${input.chatId}`) : conversationId(input.platform, input.chatId);
   const at = input.at ?? Date.now();
-  const existing = getConversation(id);
 
   const message: Message = {
     id: randomUUID(),
@@ -67,7 +66,11 @@ export function ingest(input: IncomingInput): { message: Message; conversation: 
   // The platform echoes messages we sent from here, sometimes before our send call returns.
   // Match the echo to the copy we already show instead of adding it twice.
   if (input.direction === "out" && message.externalId) {
-    const mine = listMessages(id, 50).find(
+    const recent = await listMessages(id, 50);
+    // Already stored (e.g. our send call returned first and saved this id): nothing to do.
+    // Matching it to another "sending" copy would give two messages the same platform id.
+    if (recent.some((m) => m.externalId === message.externalId)) return null;
+    const mine = recent.find(
       (m) =>
         m.direction === "out" &&
         m.status === "sending" &&
@@ -77,31 +80,46 @@ export function ingest(input: IncomingInput): { message: Message; conversation: 
         Math.abs(m.at - at) < 120_000,
     );
     if (mine) {
-      const updated = updateMessage(id, mine.id, { externalId: message.externalId, status: "sent" });
-      const conv = getConversation(id);
-      if (updated && conv) publish({ type: "message", message: updated, conversation: conv });
+      const updated = await updateMessage(id, mine.id, { externalId: message.externalId, status: "sent" });
+      // No id on the result: another instance stored this platform id a moment ago.
+      if (updated?.externalId !== message.externalId) return null;
+      const conv = await getConversation(id);
+      if (conv) await publish({ type: "message", message: updated, conversation: conv });
       return null;
     }
   }
 
-  if (!addMessage(message)) return null; // duplicate delivery
-
-  const conversation: Conversation = {
-    id,
-    platform: input.platform,
-    externalId: String(input.chatId),
-    title: input.title || existing?.title || "Unknown",
-    subtitle: input.subtitle ?? existing?.subtitle,
-    avatarUrl: input.avatarUrl ?? existing?.avatarUrl,
-    lastText: existing && existing.lastAt > at ? existing.lastText : previewText(input.text, input.attachments) ?? "",
-    lastAt: Math.max(at, existing?.lastAt ?? 0),
-    // A reply (from here or from the native app) means the chat has been read.
-    unread: input.countUnread === false ? existing?.unread ?? 0 : input.direction === "in" ? (existing?.unread ?? 0) + 1 : 0,
-    demo: input.demo ?? existing?.demo,
-    source: input.source ?? existing?.source,
-    accountId: input.accountId ?? existing?.accountId,
+  const change: ConversationChange = {
+    set: {
+      title: input.title || undefined,
+      subtitle: input.subtitle,
+      avatarUrl: input.avatarUrl,
+      demo: input.demo,
+      source: input.source,
+      accountId: input.accountId,
+      // A reply (from here or from the native app) means the chat has been read.
+      unread: input.countUnread !== false && input.direction === "out" ? 0 : undefined,
+    },
+    inc: { unread: input.countUnread !== false && input.direction === "in" ? 1 : 0 },
+    last: { at, text: previewText(input.text, input.attachments) ?? "" },
+    create: { id, platform: input.platform, externalId: String(input.chatId), title: "Unknown", lastText: "", lastAt: 0, unread: 0 },
   };
-  putConversation(conversation);
-  publish({ type: "message", message, conversation });
+
+  if (!(await addMessage(message))) {
+    // Duplicate delivery. If an earlier try stored the message but failed before updating the
+    // conversation (the platform retried because we answered 5xx), finish that part now
+    // (without counting it as unread again: we can't tell whether it was).
+    const existing = await getConversation(id);
+    if (!existing || existing.lastAt < at) {
+      const conversation = await updateConversation(id, { ...change, inc: undefined });
+      if (conversation) await publish({ type: "conversation", conversation });
+    }
+    return null;
+  }
+
+  // One atomic update: concurrent deliveries (an album, a burst of webhooks) each add their unread
+  // and the newest message wins lastText, whatever order they finish in.
+  const conversation = (await updateConversation(id, change))!;
+  await publish({ type: "message", message, conversation });
   return { message, conversation };
 }

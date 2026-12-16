@@ -1,15 +1,44 @@
+import crypto from "node:crypto";
 import { ingest } from "../ingest";
-import { getMeta, setMeta } from "../store";
+import { getMeta, kvDel, kvGet, kvSet, setMeta } from "../store";
 import type { Attachment, PlatformStatus } from "../types";
 import { attachmentKind, type OutgoingFile } from "../uploads";
-import { cfg } from "../config";
+import { cfg, loadSettings } from "../config";
 
 /* Telegram Bot API adapter: https://core.telegram.org/bots/api */
 
 const token = () => cfg("TELEGRAM_BOT_TOKEN");
-const mode = () => (cfg("TELEGRAM_MODE") === "webhook" ? "webhook" : "polling");
+/** On Vercel only webhooks work: nothing keeps running there to long-poll. */
+const onVercel = () => Boolean(process.env.VERCEL);
+const mode = () => (onVercel() || cfg("TELEGRAM_MODE") === "webhook" ? "webhook" : "polling");
+const webhookUrl = () => {
+  const base = cfg("PUBLIC_URL").replace(/\/$/, "");
+  return base ? `${base}/api/webhooks/telegram` : "";
+};
 
 export const telegramConfigured = () => Boolean(token());
+
+/**
+ * The secret Telegram sends back with every webhook call (X-Telegram-Bot-Api-Secret-Token).
+ * TELEGRAM_WEBHOOK_SECRET if set, else one derived from AUTH_SECRET and the bot token, so the public
+ * webhook URL never accepts calls without one. "" when there's no bot token (then nothing is accepted).
+ */
+export function webhookSecret(): string {
+  const set = cfg("TELEGRAM_WEBHOOK_SECRET");
+  if (set) return set;
+  const auth = process.env.AUTH_SECRET;
+  if (!token() || !auth) return "";
+  return crypto.createHmac("sha256", auth).update(`tg-webhook:${token()}`).digest("base64url");
+}
+
+/** Whether a webhook call carries our secret (constant-time compare). Call loadSettings() first. */
+export function webhookCallAllowed(header: string | null): boolean {
+  const expected = webhookSecret();
+  if (!expected || !header) return false;
+  const a = crypto.createHash("sha256").update(header).digest();
+  const b = crypto.createHash("sha256").update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 async function api<T = unknown>(method: string, body?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`https://api.telegram.org/bot${token()}/${method}`, {
@@ -60,12 +89,13 @@ function attachmentsOf(m: TgMessage): Attachment[] {
   return a;
 }
 
-export function handleTelegramUpdate(update: TgUpdate) {
-  const m = update.message ?? update.channel_post;
-  if (!m) return;
+export async function handleTelegramUpdate(update: TgUpdate) {
+  const m = update?.message ?? update?.channel_post;
+  // Not a message we understand (or a malformed body): nothing to store.
+  if (!m || typeof m.chat?.id !== "number" || typeof m.message_id !== "number" || typeof m.date !== "number") return;
   const chat = m.chat;
   const isPrivate = chat.type === "private";
-  ingest({
+  await ingest({
     platform: "telegram",
     chatId: chat.id,
     title: chat.title || fullName(chat) || chat.username || String(chat.id),
@@ -106,73 +136,150 @@ export async function sendTelegram(chatId: string, text: string) {
   return String(r.message_id);
 }
 
-/* ---------- connection: long polling (local dev) or webhook (production) ---------- */
+/* ---------- connection: webhook (Vercel, production) or long polling (one machine) ---------- */
 
-const g = globalThis as unknown as { __tgGen?: number; __tgStatus?: PlatformStatus };
+const STATUS_KEY = "tgbot.status";
+const POLL_ERROR_KEY = "tgbot.pollError";
+/** What the webhook was last set with (address + secret, hashed): when it changes, set it again. */
+const WEBHOOK_PRINT_KEY = "tgbot.webhookPrint";
+const webhookPrint = () => crypto.createHash("sha256").update(`${token()}|${webhookUrl()}|${webhookSecret()}`).digest("hex").slice(0, 16);
 
-/** (Re)starts the bot connection. Safe to call again after the token or mode changes. */
-export async function startTelegram() {
-  const gen = (g.__tgGen ?? 0) + 1;
-  g.__tgGen = gen; // any older poll loop stops after its current request
-  g.__tgStatus = undefined;
+/** Changes when the token, mode or address change, so a cached status for old settings isn't used. */
+const settingsPrint = () => crypto.createHash("sha256").update(`${token()}|${mode()}|${webhookUrl()}`).digest("hex").slice(0, 16);
+
+async function setWebhook() {
+  const url = webhookUrl();
+  if (!url) throw new Error("Receiving by webhook needs the Public URL setting.");
+  await api("setWebhook", {
+    url,
+    secret_token: webhookSecret(),
+    allowed_updates: ["message", "channel_post"],
+  });
+  await setMeta(WEBHOOK_PRINT_KEY, webhookPrint()).catch(() => {});
+  console.log("[telegram] webhook set to", url);
+}
+
+/**
+ * Applies the bot settings after they change on /admin: points Telegram's webhook at this app,
+ * or (on one machine, polling mode) removes it and restarts long polling. Throws if Telegram refuses.
+ */
+export async function setupTelegramBot() {
+  await kvDel(STATUS_KEY);
+  await kvDel(POLL_ERROR_KEY);
+  stopPolling();
   if (!telegramConfigured()) return;
-  try {
-    const me = await api<TgUser & { username: string }>("getMe");
-    g.__tgStatus = { configured: true, connected: true, account: `@${me.username}`, mode: mode() };
-  } catch (e) {
-    g.__tgStatus = { configured: true, connected: false, mode: mode(), error: String((e as Error).message) };
-    console.error("[telegram]", (e as Error).message);
-    return;
-  }
+  if (mode() === "webhook") return setWebhook();
+  await api("deleteWebhook", { drop_pending_updates: false });
+  startPolling();
+}
 
-  if (mode() === "webhook") {
-    const base = cfg("PUBLIC_URL").replace(/\/$/, "");
-    if (!base) {
-      g.__tgStatus.error = "TELEGRAM_MODE=webhook needs PUBLIC_URL";
+/**
+ * Called once when the server starts on one machine (never on Vercel): starts long polling
+ * in polling mode. In webhook mode Telegram already knows where to send updates.
+ */
+export async function startTelegram() {
+  if (onVercel()) return;
+  try {
+    await loadSettings();
+    if (!telegramConfigured() || mode() !== "polling") return;
+    // Another copy of the app (e.g. on Vercel) receives this bot's messages by webhook: taking them
+    // over here on every restart would split the chats between the two. Saving the bot settings on
+    // /admin still switches on purpose.
+    const info = await api<{ url: string }>("getWebhookInfo");
+    if (info.url && info.url !== webhookUrl()) {
+      const msg = `This bot's messages go to ${info.url}. Use a separate bot token on this computer, or save the bot settings on /admin to receive them here.`;
+      await kvSet(POLL_ERROR_KEY, msg, 365 * 24 * 3600_000).catch(() => {});
+      console.warn("[telegram]", msg);
       return;
     }
-    await api("setWebhook", {
-      url: `${base}/api/webhooks/telegram`,
-      secret_token: cfg("TELEGRAM_WEBHOOK_SECRET") || undefined,
-      allowed_updates: ["message", "channel_post"],
-    });
-    console.log("[telegram] webhook set to", `${base}/api/webhooks/telegram`);
-    return;
+    await api("deleteWebhook", { drop_pending_updates: false });
+    startPolling();
+  } catch (e) {
+    console.error("[telegram]", (e as Error).message);
   }
+}
 
-  await api("deleteWebhook", { drop_pending_updates: false });
-  console.log("[telegram] long polling started as", g.__tgStatus.account);
+/* Long polling runs only in a long-lived process on one machine, so its state is per process. */
+const g = globalThis as unknown as { __tgGen?: number };
+
+function stopPolling() {
+  g.__tgGen = (g.__tgGen ?? 0) + 1; // a running loop stops after its current request
+}
+
+function startPolling() {
+  if (onVercel()) return;
+  stopPolling();
+  const gen = g.__tgGen!;
+  console.log("[telegram] long polling started");
   void pollLoop(gen);
 }
 
 async function pollLoop(gen: number) {
-  let offset = Number(getMeta("telegram.offset") ?? 0);
+  let offset = Number((await getMeta("telegram.offset").catch(() => 0)) ?? 0);
+  let failing = false;
   while (g.__tgGen === gen) {
     try {
+      await loadSettings();
+      if (!telegramConfigured() || mode() !== "polling") break;
       const updates = await api<TgUpdate[]>("getUpdates", { offset, timeout: 25, allowed_updates: ["message", "channel_post"] });
       if (g.__tgGen !== gen) break;
       for (const u of updates) {
         try {
-          handleTelegramUpdate(u);
+          await handleTelegramUpdate(u);
         } catch (e) {
           console.error("[telegram] update failed", e);
         }
         offset = u.update_id + 1;
-        setMeta("telegram.offset", offset);
+        await setMeta("telegram.offset", offset);
       }
-      if (g.__tgStatus) g.__tgStatus.connected = true;
+      if (failing) {
+        failing = false;
+        await kvDel(POLL_ERROR_KEY).catch(() => {});
+      }
     } catch (e) {
-      if (g.__tgStatus) {
-        g.__tgStatus.connected = false;
-        g.__tgStatus.error = (e as Error).message;
-      }
+      failing = true;
+      await kvSet(POLL_ERROR_KEY, (e as Error).message, 120_000).catch(() => {});
       console.error("[telegram] poll error:", (e as Error).message);
       await new Promise((r) => setTimeout(r, 5000));
     }
   }
 }
 
-export function telegramStatus(): PlatformStatus {
+/**
+ * The bot's state, checked with Telegram at most once a minute (shared by every instance).
+ * In webhook mode it also checks where Telegram sends updates, and sets the webhook if none is set
+ * (e.g. when the settings come from the environment and were never saved on /admin).
+ */
+export async function telegramStatus(): Promise<PlatformStatus> {
   if (!telegramConfigured()) return { configured: false, connected: false };
-  return g.__tgStatus ?? { configured: true, connected: false, mode: mode(), error: "Starting…" };
+  const print = settingsPrint();
+  const cached = await kvGet<{ print: string; s: PlatformStatus }>(STATUS_KEY).catch(() => undefined);
+  if (cached?.print === print) return cached.s;
+
+  let s: PlatformStatus;
+  try {
+    const me = await api<TgUser & { username: string }>("getMe");
+    s = { configured: true, connected: true, account: `@${me.username}`, mode: mode() };
+    if (mode() === "webhook") {
+      const url = webhookUrl();
+      let info = await api<{ url: string; last_error_message?: string; last_error_date?: number }>("getWebhookInfo");
+      // Not set yet (settings from the environment only), or set before with another secret
+      // (e.g. none, by an older version): calls would be refused, so set it again.
+      const stale = info.url === url && (await getMeta(WEBHOOK_PRINT_KEY).catch(() => undefined)) !== webhookPrint();
+      if (url && (!info.url || stale)) {
+        await setWebhook();
+        info = { url };
+      }
+      if (!url) s = { ...s, connected: false, error: "Receiving by webhook needs the Public URL setting." };
+      else if (info.url !== url) s = { ...s, connected: false, error: `Telegram sends this bot's messages to ${info.url}. Save the bot settings on /admin to use this app.` };
+      else if (info.last_error_message && info.last_error_date && Date.now() / 1000 - info.last_error_date < 600) s = { ...s, error: info.last_error_message };
+    } else {
+      const err = await kvGet<string>(POLL_ERROR_KEY).catch(() => undefined);
+      if (err) s = { ...s, connected: false, error: err };
+    }
+  } catch (e) {
+    s = { configured: true, connected: false, mode: mode(), error: (e as Error).message };
+  }
+  await kvSet(STATUS_KEY, { print, s }, 60_000).catch(() => {});
+  return s;
 }

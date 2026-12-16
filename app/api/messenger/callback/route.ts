@@ -4,6 +4,9 @@ import { getCurrentUser } from "@/lib/auth";
 import { completeFacebookLogin } from "@/lib/platforms/messenger";
 import { STATE_COOKIE, redirectUri } from "@/lib/fb-oauth";
 
+// The Pages' recent chats are imported after the redirect is sent (after()), within this limit.
+export const maxDuration = 120;
+
 /** Facebook sends the browser back here after the person approves (or cancels). */
 export async function GET(req: Request) {
   const me = await getCurrentUser();

@@ -1,5 +1,6 @@
 import { requireUser } from "@/lib/auth";
-import { findUpload, serveFile } from "@/lib/uploads";
+import { serveStored } from "@/lib/files";
+import { findUpload } from "@/lib/uploads";
 
 /** A file sent from the inbox (signed-in users only). */
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
@@ -7,5 +8,5 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   if (auth instanceof Response) return auth;
   const f = await findUpload((await ctx.params).id);
   if (!f) return new Response("Not found", { status: 404 });
-  return serveFile(req, f.file, f.mime, f.name);
+  return serveStored(req, f.key, f.mime, f.name);
 }

@@ -19,7 +19,11 @@ export interface SessionPayload {
 function secret() {
   const s = process.env.AUTH_SECRET;
   if (!s || s.length < 32) {
-    throw new Error("AUTH_SECRET is missing or shorter than 32 characters. Set it in .env.local.");
+    throw new Error(
+      process.env.VERCEL
+        ? "AUTH_SECRET is missing or shorter than 32 characters. Set it in the Vercel project's environment variables, then redeploy."
+        : "AUTH_SECRET is missing or shorter than 32 characters. Set it in .env.local.",
+    );
   }
   return s;
 }

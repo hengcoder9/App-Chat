@@ -160,11 +160,18 @@ export function Composer({
     if (file && body.length > 1024) return setError("A caption can be up to 1024 characters.");
     const f = file;
     const v = f && voice?.file === f ? voice : null;
-    busyRef.current = true; // until submit takes over: reading a video's details takes a moment
-    const info = f && !v ? await mediaInfo(f) : {};
-    busyRef.current = false;
+    // Clear the box first, so what's on screen is what goes out: reading a video's details takes a
+    // moment, and anything typed meanwhile must not be wiped when the send starts.
     setText("");
     setFile(null);
+    busyRef.current = true; // until submit takes over
+    if (f) setProgress(0); // shows as busy while the details are read
+    let info: Pick<Outgoing, "duration" | "width" | "height"> = {};
+    try {
+      if (f && !v) info = await mediaInfo(f);
+    } finally {
+      busyRef.current = false;
+    }
     const ok = await submit({ text: body, file: f ?? undefined, ...(v ? { voice: true, duration: v.duration } : info) });
     if (!mounted.current) return;
     if (ok) {

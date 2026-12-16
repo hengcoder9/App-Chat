@@ -1,4 +1,4 @@
-import { listConversations, listMessages } from "./store";
+import { listConversations, messagesSince } from "./store";
 import type { Message, Platform } from "./types";
 
 export interface StatsQuery {
@@ -83,7 +83,7 @@ function totalsFor(chats: { msgs: Message[] }[], from: number, to: number): Tota
   };
 }
 
-export function computeStats(q: StatsQuery): Stats {
+export async function computeStats(q: StatsQuery): Promise<Stats> {
   const days = Math.min(Math.max(Math.round(q.days), 1), 365);
   const shift = -q.tzOffset * 60_000; // UTC → viewer's local time
   const now = Date.now();
@@ -93,12 +93,20 @@ export function computeStats(q: StatsQuery): Stats {
   const to = now + 1;
   const prevFrom = from - days * DAY;
 
-  const all = listConversations();
+  const [all, recent] = await Promise.all([listConversations(), messagesSince(prevFrom)]);
   const hasSamples = all.some((c) => c.demo);
   // "Saved Messages" is your own notes chat on Telegram, not a conversation with anyone.
   const isSelfChat = (c: (typeof all)[number]) => c.source === "user" && c.subtitle === "Your cloud chat";
   const convs = all.filter((c) => (q.platform === "all" || c.platform === q.platform) && (q.includeSamples || !c.demo) && !isSelfChat(c));
-  const chats = convs.map((c) => ({ c, msgs: listMessages(c.id, Number.MAX_SAFE_INTEGER) }));
+  // Only messages from the start of the previous period on: both periods need nothing older.
+  // (A customer message still unanswered from before then no longer counts toward reply time.)
+  const byConv = new Map<string, Message[]>();
+  for (const m of recent) {
+    const list = byConv.get(m.conversationId);
+    if (list) list.push(m);
+    else byConv.set(m.conversationId, [m]);
+  }
+  const chats = convs.map((c) => ({ c, msgs: (byConv.get(c.id) ?? []).sort((a, b) => a.at - b.at) }));
 
   const daily: Stats["daily"] = Array.from({ length: days }, (_, i) => ({
     date: new Date(localToday - (days - 1 - i) * DAY).toISOString().slice(0, 10),

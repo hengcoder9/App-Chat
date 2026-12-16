@@ -1,15 +1,20 @@
 import { randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
-import path from "node:path";
+import { getJson, putFile } from "./files";
+import { getMeta, setMeta } from "./store";
 import type { Attachment } from "./types";
 
 /*
- * Files you send from the inbox are kept in data/uploads/, so the chat can show them
- * (they're also sent to the platform). Served by /api/files/<id> to signed-in users only.
+ * Files you send from the inbox are kept (data/uploads/ or Blob storage, see lib/files.ts), so the chat
+ * can show them (they're also sent to the platform). Served by /api/files/<id> to signed-in users only.
  */
 
-const DIR = path.join(process.cwd(), "data", "uploads");
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Where the browser may put a file before sending it (Blob storage): one plain name under incoming/.
+ * No other characters and not just dots, so no "..", "%2e%2e" or "/" can make it point at another stored file.
+ */
+export const INCOMING_PATH = /^incoming\/(?!\.+$)[A-Za-z0-9._-]{1,200}$/;
 
 export interface OutgoingFile {
   data: Buffer;
@@ -51,9 +56,10 @@ export function attachmentLabel(f: { name: string; mime: string; voice?: boolean
 
 export async function saveUpload(f: OutgoingFile): Promise<Attachment> {
   const id = randomUUID();
-  await fs.mkdir(DIR, { recursive: true });
-  await fs.writeFile(path.join(DIR, id), f.data);
-  await fs.writeFile(path.join(DIR, `${id}.json`), JSON.stringify({ name: f.name, mime: f.mime, size: f.data.length }));
+  await putFile(`uploads/${id}`, f.data, f.mime);
+  // Name and type go in the database, not a .json file next to it: on Vercel each stored file
+  // costs a Blob operation (the free plan has few), and reading the database is cheaper.
+  await setMeta(`upload:${id}`, JSON.stringify({ name: f.name, mime: f.mime, size: f.data.length }));
   return {
     kind: attachmentKind(f),
     url: `/api/files/${id}`,
@@ -66,72 +72,22 @@ export async function saveUpload(f: OutgoingFile): Promise<Attachment> {
   };
 }
 
-/** Where an upload is on disk, with its name and type; null if there's no such upload. */
-export async function findUpload(id: string): Promise<{ file: string; name: string; mime: string } | null> {
+/** An upload's storage key, name and type; null if there's no such upload. */
+export async function findUpload(id: string): Promise<{ key: string; name: string; mime: string } | null> {
   if (!ID_RE.test(id)) return null;
-  try {
-    const meta = JSON.parse(await fs.readFile(path.join(DIR, `${id}.json`), "utf8")) as { name: string; mime: string };
-    return { file: path.join(DIR, id), name: meta.name, mime: meta.mime };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Serves a file from disk with fileHeaders, reading only what is asked for.
- * Supports one "Range: bytes=…" range (206), which audio and video players use to seek,
- * and which Safari needs before it will play at all.
- */
-export async function serveFile(req: Request, file: string, mime: string, name: string): Promise<Response> {
-  let handle: fs.FileHandle;
-  try {
-    handle = await fs.open(file, "r");
-  } catch {
-    return new Response("Not found", { status: 404 });
-  }
-  try {
-    const size = (await handle.stat()).size;
-    const headers: Record<string, string> = { ...fileHeaders(mime, name), "accept-ranges": "bytes" };
-    let start = 0;
-    let end = size - 1;
-    let status = 200;
-    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.get("range")?.trim() ?? "");
-    if (range && (range[1] || range[2])) {
-      if (range[1]) {
-        start = Number(range[1]);
-        if (range[2]) end = Math.min(Number(range[2]), size - 1);
-      } else {
-        start = Math.max(0, size - Number(range[2])); // "bytes=-500": the last 500 bytes
-      }
-      if (start >= size || start > end) {
-        return new Response(null, { status: 416, headers: { ...headers, "content-range": `bytes */${size}` } });
-      }
-      status = 206;
-      headers["content-range"] = `bytes ${start}-${end}/${size}`;
+  const saved = await getMeta(`upload:${id}`);
+  let meta: { name: string; mime: string } | null = null;
+  if (typeof saved === "string") {
+    try {
+      meta = JSON.parse(saved) as { name: string; mime: string };
+    } catch {
+      meta = null;
     }
-    const length = Math.max(0, end - start + 1);
-    const data = Buffer.alloc(length);
-    if (length) await handle.read(data, 0, length, start);
-    headers["content-length"] = String(length);
-    return new Response(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), { status, headers });
-  } finally {
-    await handle.close();
   }
+  // Files sent before this change have a .json file instead.
+  meta ??= await getJson<{ name: string; mime: string }>(`uploads/${id}.json`);
+  return meta ? { key: `uploads/${id}`, name: meta.name, mime: meta.mime } : null;
 }
 
-// Types a browser may show inline. Anything else (HTML, SVG, scripts…) is served as a download,
-// so a file someone sends you can't run in this app's pages.
-const INLINE = /^(image\/(jpeg|png|gif|webp)|audio\/(ogg|mpeg|mp4|webm|wav|x-wav|aac|x-m4a)|video\/(mp4|webm|ogg|quicktime)|application\/pdf)$/;
 
-/** Response headers for serving a user-supplied file safely. */
-export function fileHeaders(mime: string, name: string): Record<string, string> {
-  const inline = INLINE.test(mime);
-  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
-  return {
-    "content-type": inline ? mime : "application/octet-stream",
-    "content-disposition": `${inline ? "inline" : "attachment"}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
-    "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox",
-    "cache-control": "private, max-age=86400",
-  };
-}
+export { fileHeaders } from "./files";
