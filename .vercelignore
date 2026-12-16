@@ -1,5 +1,6 @@
-data/
+# Leading "/" = only the top-level folder: a bare "data/" would also drop app/api/admin/data.
+/data/
 .env*
 *.tsbuildinfo
-.next
-node_modules
+/.next
+/node_modules

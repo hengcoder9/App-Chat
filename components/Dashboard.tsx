@@ -215,7 +215,7 @@ export default function Dashboard() {
     <div className="min-h-dvh">
       <header className="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
-          <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper" aria-label="Back to inbox"><Icon d={paths.back} /></Link>
+          <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper sm:hidden" aria-label="Back to inbox"><Icon d={paths.back} /></Link>
           <h1 className="mr-auto text-lg font-bold tracking-tight">Dashboard</h1>
 
           {/* One filter row scopes everything below. */}

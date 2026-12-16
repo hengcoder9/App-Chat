@@ -1,441 +1,190 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { useEffect, useRef } from "react";
 import type { SessionUser } from "@/lib/types";
-import { Icon, MessengerIcon, TelegramIcon, paths } from "./icons";
+import { Icon, paths } from "./icons";
 import { UserAvatar } from "./UserAvatar";
 import { useBlockFileDrop } from "./useBlockFileDrop";
+import { Connections } from "./admin/Connections";
+import { DataSection } from "./admin/DataSection";
+import { connectionsSummary } from "./admin/health";
+import { Overview } from "./admin/Overview";
+import { Users } from "./admin/Users";
+import { Dot, SectionLink, getList, getObject, mb, num, ring, sectionOf, useResource, type AdminUser, type DataInfo, type Section, type StatusInfo, type Summary, type Tone } from "./admin/shared";
 
-/**
- * GETs a JSON list for the admin page. Throws a plain-English message when the answer isn't one
- * (an { error } from the server, or a platform error page), so it is never put in place of the list.
+/*
+ * Admin: a page header, a section menu (a column on wider screens, a scrolling row on phones) and the
+ * chosen section, kept in the URL as ?section=… (Overview when missing or unknown). The connection status and
+ * users load on open, side by side; the stored-data summary (slow: it counts every message) only once the
+ * Overview or Data section is shown. They are shared by the menu, the Overview and the Users and Data
+ * sections, reloaded when Users or Data is opened again, and one failing never stops the others.
  */
-async function getList<T>(url: string): Promise<T[]> {
-  let r: Response;
-  try {
-    r = await fetch(url, { cache: "no-store" });
-  } catch {
-    throw new Error("Couldn't reach the server. Check your connection.");
-  }
-  if (r.status === 401) {
-    window.location.href = "/login";
-    throw new Error("Your session has ended. Sign in again.");
-  }
-  const j = (await r.json().catch(() => null)) as unknown;
-  if (r.ok && Array.isArray(j)) return j as T[];
-  if (r.status === 403) throw new Error("Only admins can see this.");
-  throw new Error((j as { error?: string } | null)?.error ?? `Couldn't load this (${r.status}).`);
-}
 
-/** Sends a request and reads its JSON answer; a non-JSON answer (platform error page) becomes { error }. */
-async function callJson(url: string, init: RequestInit): Promise<{ ok: boolean; status: number; j: Record<string, unknown> & { error?: string } }> {
-  try {
-    const r = await fetch(url, init);
-    if (r.status === 401) window.location.href = "/login";
-    const j = (await r.json().catch(() => null)) as (Record<string, unknown> & { error?: string }) | null;
-    return { ok: r.ok && j !== null, status: r.status, j: j ?? { error: r.status === 504 ? "The server took too long to answer. Try again." : `Failed (${r.status}).` } };
-  } catch {
-    return { ok: false, status: 0, j: { error: "Couldn't reach the server. Check your connection." } };
-  }
-}
-
-interface Setting {
-  key: string;
-  group: "telegram-account" | "telegram-bot" | "facebook" | "app";
+interface NavItem {
+  id: Section;
   label: string;
-  help: string;
-  secret: boolean;
-  options?: string[];
-  placeholder?: string;
-  source: "admin" | "env" | "unset";
-  hasValue: boolean;
-  value: string;
+  icon: string;
+  /** Small line under the label (wide screens) or count chip (phones). */
+  meta?: { text: string; short?: string; tone?: Tone };
 }
-
-interface AdminUser { id: string; email: string; name: string; role: "admin" | "member"; avatarUrl?: string; createdAt: number; you: boolean }
-
-const GROUPS: { id: Setting["group"]; title: string; desc: string; icon: React.ReactNode; test?: "telegram-account" | "telegram-bot" | "facebook"; required?: string[] }[] = [
-  { id: "telegram-account", title: "Telegram account app", desc: "Lets you sign in with your own Telegram account (QR code / phone). Get the values at my.telegram.org → API development tools.", icon: <span className="grid size-9 place-items-center rounded-xl bg-telegram text-white"><TelegramIcon className="size-5" /></span>, test: "telegram-account", required: ["TELEGRAM_API_ID", "TELEGRAM_API_HASH"] },
-  { id: "facebook", title: "Meta app (Facebook Messenger)", desc: "Powers “Continue with Facebook” for Pages and checks webhook signatures. From developers.facebook.com → your app → Settings → Basic.", icon: <span className="grid size-9 place-items-center rounded-xl bg-messenger text-white"><MessengerIcon className="size-5" /></span>, test: "facebook", required: ["MESSENGER_APP_ID", "MESSENGER_APP_SECRET"] },
-  { id: "telegram-bot", title: "Telegram bot (optional)", desc: "A bot from @BotFather. Its chats appear marked “bot”.", icon: <span className="grid size-9 place-items-center rounded-xl bg-telegram/15 text-telegram"><TelegramIcon className="size-5" /></span>, test: "telegram-bot", required: ["TELEGRAM_BOT_TOKEN"] },
-  { id: "app", title: "App", desc: "General settings.", icon: <span className="grid size-9 place-items-center rounded-xl bg-ink text-white"><Icon d={paths.settings} className="size-5" /></span> },
-];
-
-const input = "w-full rounded-lg border border-line bg-white px-3 py-2 text-sm outline-none transition focus:border-messenger focus:ring-4 focus:ring-messenger/10";
 
 export default function AdminPanel({ me }: { me: SessionUser }) {
-  const [tab, setTab] = useState<"apps" | "users" | "data">("apps");
   useBlockFileDrop();
-  return (
-    <div className="min-h-dvh">
-      <header className="sticky top-0 z-10 border-b border-line bg-white/90 backdrop-blur">
-        <div className="mx-auto flex max-w-4xl items-center gap-3 px-4 py-3">
-          <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper" aria-label="Back to inbox"><Icon d={paths.back} /></Link>
-          <h1 className="flex-1 text-lg font-bold tracking-tight">Admin</h1>
-          <span className="hidden text-xs text-muted sm:block">Signed in as {me.email}</span>
-        </div>
-        <nav className="mx-auto flex max-w-4xl gap-1 px-4">
-          {([["apps", "API apps"], ["users", "Users"], ["data", "Data"]] as const).map(([id, label]) => (
-            <button key={id} onClick={() => setTab(id)} className={`border-b-2 px-3 py-2 text-sm font-medium transition ${tab === id ? "border-ink text-ink" : "border-transparent text-muted hover:text-ink"}`}>{label}</button>
-          ))}
-        </nav>
-      </header>
-      <main className="mx-auto max-w-4xl px-4 pt-6 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)]">{tab === "apps" ? <ApiApps /> : tab === "users" ? <Users /> : <DataTab />}</main>
-    </div>
-  );
-}
+  const section = sectionOf(useSearchParams().get("section"));
 
-/* ---------------- API apps ---------------- */
+  const status = useResource(() => getObject<StatusInfo>("/api/status"));
+  const users = useResource(() => getList<AdminUser>("/api/admin/users"));
+  const data = useResource(() => getObject<DataInfo>("/api/admin/data"), section === "overview" || section === "data");
+  const summary: Summary = { status, users, data };
 
-function ApiApps() {
-  const [settings, setSettings] = useState<Setting[] | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const load = useCallback(async () => {
-    setLoadError(null);
-    try {
-      setSettings(await getList<Setting>("/api/admin/settings"));
-    } catch (e) {
-      setLoadError((e as Error).message);
-    }
-  }, []);
-  useEffect(() => void load(), [load]);
-
-  if (!settings) return <LoadState error={loadError} onRetry={() => void load()} />;
-  return (
-    <div className="space-y-5">
-      <p className="text-sm text-muted">
-        Values saved here are stored encrypted and take priority over <code className="rounded bg-white px-1">.env.local</code>. Secrets are never shown again after saving; leave a secret field empty to keep its current value.
-      </p>
-      {GROUPS.map((g) => (
-        <GroupCard key={g.id} group={g} settings={settings.filter((s) => s.group === g.id)} onSaved={setSettings} />
-      ))}
-    </div>
-  );
-}
-
-function GroupCard({ group, settings, onSaved }: { group: (typeof GROUPS)[number]; settings: Setting[]; onSaved: (s: Setting[]) => void }) {
-  const [draft, setDraft] = useState<Record<string, string>>({});
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [busy, setBusy] = useState<"save" | "test" | null>(null);
-
-  const dirty = Object.keys(draft).length > 0;
-  const configured = (group.required ?? []).every((k) => settings.find((s) => s.key === k)?.hasValue);
-
-  async function send(changes: Record<string, string | null>) {
-    setBusy("save");
-    setMsg(null);
-    try {
-      const { ok, j } = await callJson("/api/admin/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ changes }) });
-      // The answer to a save is the full settings list; anything else is an error.
-      if (!ok || !Array.isArray(j)) {
-        setErrors((j.errors as Record<string, string> | undefined) ?? {});
-        setMsg({ ok: false, text: j.error ?? "Some values are not valid." });
-        return false;
-      }
-      setErrors({});
-      setDraft({});
-      onSaved(j as unknown as Setting[]);
-      setMsg({ ok: true, text: "Saved. Changes apply right away." });
-      return true;
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function test() {
-    if (!group.test) return;
-    if (dirty && !(await send(draft))) return;
-    setBusy("test");
-    try {
-      const { j } = await callJson("/api/admin/test", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: group.test }) });
-      setMsg({ ok: j.ok === true, text: String(j.message ?? j.error ?? "No answer from the test.") });
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  return (
-    <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-      <div className="flex items-start gap-3">
-        {group.icon}
-        <div className="min-w-0 flex-1">
-          <h2 className="font-semibold">{group.title}</h2>
-          <p className="text-sm text-muted">{group.desc}</p>
-        </div>
-        {group.test && (
-          <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${configured ? "bg-emerald-50 text-emerald-700" : "bg-gray-100 text-muted"}`}>{configured ? "Configured" : "Not set"}</span>
-        )}
-      </div>
-
-      <form onSubmit={(e) => { e.preventDefault(); void send(draft); }} className="mt-4 grid gap-4 sm:grid-cols-2">
-        {settings.map((s) => (
-          <label key={s.key} className="block">
-            <span className="mb-1 flex items-center gap-2 text-sm font-medium">
-              {s.label}
-              <SourceTag s={s} onClear={() => void send({ [s.key]: null })} />
-            </span>
-            {s.options ? (
-              <select className={input} value={draft[s.key] ?? s.value ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}>
-                {!s.value && <option value="">Default</option>}
-                {s.options.map((o) => <option key={o}>{o}</option>)}
-              </select>
-            ) : (
-              <input
-                className={`${input} ${errors[s.key] ? "border-rose-400" : ""}`}
-                type={s.secret ? "password" : "text"}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder={s.secret ? (s.hasValue ? `${s.value} (saved, type to replace)` : "Not set") : s.placeholder ?? ""}
-                value={draft[s.key] ?? (s.secret ? "" : s.value)}
-                onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}
-              />
-            )}
-            <span className={`mt-1 block text-xs ${errors[s.key] ? "text-rose-600" : "text-muted"}`}>{errors[s.key] ?? s.help}</span>
-          </label>
-        ))}
-
-        <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
-          <button disabled={!dirty || !!busy} className="rounded-lg bg-ink px-4 py-2 text-sm font-semibold text-white disabled:opacity-40">{busy === "save" ? "Saving…" : "Save"}</button>
-          {group.test && (
-            <button type="button" onClick={() => void test()} disabled={!!busy} className="rounded-lg border border-line px-4 py-2 text-sm font-medium hover:bg-paper disabled:opacity-40">
-              {busy === "test" ? "Testing…" : dirty ? "Save & test" : "Test connection"}
-            </button>
-          )}
-          {dirty && <button type="button" onClick={() => { setDraft({}); setErrors({}); }} className="px-2 text-sm text-muted hover:text-ink">Discard</button>}
-          {msg && <span className={`text-sm ${msg.ok ? "text-emerald-700" : "text-rose-600"}`}>{msg.text}</span>}
-        </div>
-      </form>
-    </section>
-  );
-}
-
-function SourceTag({ s, onClear }: { s: Setting; onClear: () => void }) {
-  if (s.source === "env") return <span className="rounded bg-paper px-1.5 py-0.5 text-[10px] font-medium text-muted" title="Value comes from .env.local">.env</span>;
-  if (s.source === "admin")
-    return (
-      <button type="button" onClick={onClear} title="Remove the saved value and use .env.local again" className="rounded bg-messenger/10 px-1.5 py-0.5 text-[10px] font-medium text-messenger hover:bg-rose-50 hover:text-rose-600">
-        saved · reset
-      </button>
-    );
-  return null;
-}
-
-/* ---------------- Users ---------------- */
-
-function Users() {
-  const [users, setUsers] = useState<AdminUser[] | null>(null);
-  const [adding, setAdding] = useState(false);
-  const [form, setForm] = useState({ name: "", email: "", password: "", role: "member" });
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoadError(null);
-    try {
-      setUsers(await getList<AdminUser>("/api/admin/users"));
-    } catch (e) {
-      setLoadError((e as Error).message);
-    }
-  }, []);
-  useEffect(() => void load(), [load]);
-
-  async function call(url: string, method: string, body?: object, ok?: string) {
-    setMsg(null);
-    const r = await callJson(url, { method, headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
-    // Some answers have no body; only the status matters then.
-    if (!r.ok && !(r.status >= 200 && r.status < 300)) {
-      setMsg({ ok: false, text: r.j.error ?? "Failed" });
-      return false;
-    }
-    if (ok) setMsg({ ok: true, text: ok });
-    await load();
-    return true;
-  }
-
-  async function add(e: React.FormEvent) {
-    e.preventDefault();
-    if (await call("/api/admin/users", "POST", form, `Added ${form.email}. Share the password with them; they can change it in Settings.`)) {
-      setForm({ name: "", email: "", password: "", role: "member" });
-      setAdding(false);
-    }
-  }
-
-  async function resetPassword(u: AdminUser) {
-    const pw = prompt(`New password for ${u.email} (8+ characters). They will be signed out everywhere.`);
-    if (pw) await call(`/api/admin/users/${u.id}`, "PATCH", { password: pw }, `Password changed for ${u.email}.`);
-  }
-
-  async function remove(u: AdminUser) {
-    if (confirm(`Delete ${u.email}? They won't be able to sign in any more. Chats are not affected.`)) await call(`/api/admin/users/${u.id}`, "DELETE", undefined, `Deleted ${u.email}.`);
-  }
-
-  if (!users) return <LoadState error={loadError} onRetry={() => void load()} />;
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-muted">Everyone here shares the same inbox. <b>Admins</b> can also manage API apps, connected accounts and users.</p>
-        {!adding && <button onClick={() => { setAdding(true); setMsg(null); }} className="shrink-0 rounded-lg bg-ink px-3 py-2 text-sm font-semibold text-white">Add user</button>}
-      </div>
-
-      {msg && <p className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>{msg.text}</p>}
-
-      {adding && (
-        <form onSubmit={add} className="grid gap-3 rounded-2xl border border-line bg-white p-5 shadow-sm sm:grid-cols-2">
-          <input className={input} placeholder="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-          <input className={input} type="email" required placeholder="Email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} autoComplete="off" />
-          <input className={input} type="password" required minLength={8} placeholder="Temporary password (8+ characters)" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="new-password" />
-          <select className={input} value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
-            <option value="member">Member: inbox only</option>
-            <option value="admin">Admin: full access</option>
-          </select>
-          <div className="flex gap-2 sm:col-span-2">
-            <button className="rounded-lg bg-ink px-4 py-2 text-sm font-semibold text-white">Create user</button>
-            <button type="button" onClick={() => setAdding(false)} className="px-2 text-sm text-muted hover:text-ink">Cancel</button>
-          </div>
-        </form>
-      )}
-
-      <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line bg-white shadow-sm">
-        {users.map((u) => (
-          <li key={u.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
-            <UserAvatar name={u.name} src={u.avatarUrl} className="size-9 text-xs" />
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-semibold">{u.name} {u.you && <span className="font-normal text-muted">(you)</span>}</div>
-              <div className="truncate text-xs text-muted">{u.email} · added {new Date(u.createdAt).toLocaleDateString()}</div>
-            </div>
-            <select
-              value={u.role}
-              disabled={u.you}
-              title={u.you ? "You can't change your own role" : "Role"}
-              onChange={(e) => void call(`/api/admin/users/${u.id}`, "PATCH", { role: e.target.value }, `${u.email} is now ${e.target.value === "admin" ? "an admin" : "a member"}.`)}
-              className="rounded-lg border border-line bg-white px-2 py-1.5 text-xs disabled:opacity-60"
-            >
-              <option value="member">Member</option>
-              <option value="admin">Admin</option>
-            </select>
-            {!u.you && (
-              <>
-                <button onClick={() => void resetPassword(u)} className="rounded-lg px-2 py-1.5 text-xs text-muted hover:bg-paper hover:text-ink">Reset password</button>
-                <button onClick={() => void remove(u)} className="rounded-lg px-2 py-1.5 text-xs text-rose-600 hover:bg-rose-50">Delete</button>
-              </>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-/** "Loading…", or why the list couldn't load with a way to try again. */
-/* ---------------- Data ---------------- */
-
-interface DataInfo {
-  chats: number;
-  messages: number;
-  files: { files: number; bytes: number };
-  statsSince: number | null;
-}
-
-const mb = (bytes: number) => (bytes < 1e6 ? `${Math.max(0, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`);
-
-/** What's stored, and actions that clear it. Each one asks for a second click before it runs. */
-function DataTab() {
-  const [info, setInfo] = useState<DataInfo | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-
-  async function load() {
-    setError(null);
-    const { ok, j } = await callJson("/api/admin/data", { cache: "no-store" });
-    if (ok) setInfo(j as unknown as DataInfo);
-    else setError(j.error ?? "Couldn't load the data summary.");
-  }
+  // Opening Users or Data again shows fresh numbers (as the old tabs did), and keyboard and screen-reader
+  // users land on the new section's heading instead of the top of the page. Not on the first render: the
+  // first load is already running and focus stays where the browser put it.
+  const shown = useRef(section);
+  const { reload: reloadUsers, loading: usersLoading } = users;
+  const { reload: reloadData, idle: dataIdle, loading: dataLoading } = data;
   useEffect(() => {
-    void load();
-  }, []);
+    if (shown.current === section) return;
+    shown.current = section;
+    if (section === "users" && !usersLoading) void reloadUsers();
+    // The first time Data is shown, `enabled` above starts its load; never start a second count while one runs.
+    if (section === "data" && !dataIdle && !dataLoading) void reloadData();
+    document.querySelector<HTMLElement>("#admin-section [data-section-heading]")?.focus({ preventScroll: true });
+  }, [section, reloadUsers, reloadData, dataIdle, usersLoading, dataLoading]);
 
-  async function run(action: string) {
-    setConfirm(null);
-    setBusy(action);
-    setMsg(null);
-    try {
-      const { ok, j } = await callJson("/api/admin/data", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) });
-      setMsg({ ok, text: String(j.message ?? j.error ?? (ok ? "Done." : "That didn't work.")) });
-      await load();
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  const actions: { id: string; title: string; what: React.ReactNode; button: string; danger: boolean; confirmText: string }[] = [
-    {
-      id: "chats",
-      title: "Chats and messages",
-      what: <>{info ? <><b>{info.chats}</b> chats, <b>{info.messages}</b> messages stored.</> : "…"} Telegram fetches your recent chats again within a minute (older history loads when you open a chat). Messenger brings back each Page&rsquo;s 25 most recent conversations; older Messenger and bot history is gone.</>,
-      button: "Clear chats and messages",
-      danger: true,
-      confirmText: "Delete every stored chat and message? This can't be undone.",
-    },
-    {
-      id: "media",
-      title: "Stored photos and files",
-      what: <>{info ? <><b>{info.files.files}</b> files, <b>{mb(info.files.bytes)}</b>.</> : "…"} Chat photos and Telegram photos, videos and voice notes download again when they&rsquo;re shown. Files you sent from here can&rsquo;t be opened any more.</>,
-      button: "Clear stored files",
-      danger: true,
-      confirmText: "Delete every stored photo and file? Files you sent can't be recovered.",
-    },
-    {
-      id: info?.statsSince ? "stats-all" : "stats",
-      title: "Dashboard numbers",
-      what: info?.statsSince ? <>Counting from <b>{new Date(info.statsSince).toLocaleString()}</b>. Messages before that are kept but not counted.</> : <>Start the dashboard&rsquo;s numbers fresh from now. Nothing is deleted: older messages just stop counting.</>,
-      button: info?.statsSince ? "Count all messages again" : "Reset dashboard numbers",
-      danger: false,
-      confirmText: info?.statsSince ? "Count all stored messages on the dashboard again?" : "Start counting the dashboard from now?",
-    },
+  const conn = status.data ? connectionsSummary(status.data) : null;
+  const admins = users.data?.filter((u) => u.role === "admin").length ?? 0;
+  const items: NavItem[] = [
+    { id: "overview", label: "Overview", icon: paths.grid, meta: conn ? { text: conn.issues ? conn.text : conn.working ? "All good" : "Nothing set up yet", short: conn.issues ? String(conn.issues) : undefined, tone: conn.issues ? conn.tone : conn.working ? "ok" : "off" } : status.error ? { text: "Couldn't check" } : undefined },
+    { id: "connections", label: "Connections", icon: paths.plug, meta: conn ? { text: conn.text, tone: conn.tone } : status.error ? { text: "Couldn't check" } : undefined },
+    { id: "users", label: "Users", icon: paths.users, meta: users.data ? { text: `${users.data.length} user${users.data.length === 1 ? "" : "s"} · ${admins} admin${admins === 1 ? "" : "s"}`, short: String(users.data.length) } : users.error ? { text: "Couldn't load" } : undefined },
+    // Not counted until Overview or Data is opened: the line stays empty rather than looking like it's loading.
+    { id: "data", label: "Data", icon: paths.database, meta: data.data ? { text: `${num(data.data.chats)} chats · ${mb(data.data.files.bytes)}` } : data.error ? { text: "Couldn't load" } : data.idle ? { text: "" } : undefined },
   ];
 
   return (
-    <div className="space-y-4">
-      <p className="text-sm text-muted">
-        Your account, other users, connected Telegram and Facebook logins and API keys are never removed here.
-      </p>
-      {!info && <LoadState error={error} onRetry={() => void load()} />}
-      {msg && <p className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>{msg.text}</p>}
-      {actions.map((a) => (
-        <section key={a.id} className="rounded-2xl border border-line bg-white p-5 shadow-sm">
-          <h2 className="font-semibold">{a.title}</h2>
-          <p className="mt-1 text-sm text-muted">{a.what}</p>
-          {confirm === a.id ? (
-            <div className={`mt-3 flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-sm ${a.danger ? "bg-rose-50 text-rose-800" : "bg-paper"}`}>
-              <span className="flex-1">{a.confirmText}</span>
-              <button onClick={() => void run(a.id)} className={`rounded-lg px-3 py-1.5 font-semibold text-white ${a.danger ? "bg-rose-600 hover:bg-rose-700" : "bg-ink"}`}>Yes, {a.danger ? "delete" : "do it"}</button>
-              <button onClick={() => setConfirm(null)} className="rounded-lg px-3 py-1.5 font-medium text-ink/70 hover:bg-white">Cancel</button>
+    <div className="min-h-dvh">
+      <header className="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur md:static md:bg-white">
+        <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 pt-3 pb-3 sm:px-6 md:py-5">
+          <Link href="/" className={`-ml-2.5 grid size-11 shrink-0 place-items-center rounded-xl text-muted hover:bg-paper sm:hidden ${ring}`} aria-label="Back to inbox">
+            <Icon d={paths.back} />
+          </Link>
+          <span className="hidden size-11 shrink-0 place-items-center rounded-2xl bg-ink text-white sm:grid">
+            <Icon d={paths.shield} className="size-5" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-lg font-bold tracking-tight sm:text-2xl">Admin</h1>
+            <p className="hidden truncate text-sm text-muted sm:block">Manage connections, users and stored data for everyone on this inbox.</p>
+          </div>
+          <div className="hidden min-w-0 items-center gap-2 rounded-full border border-line bg-white py-1 pr-3.5 pl-1 shadow-sm sm:flex" title={me.email}>
+            <UserAvatar name={me.name} src={me.avatarUrl} className="size-8 text-[11px]" />
+            <div className="min-w-0 leading-tight">
+              <div className="text-[11px] text-muted">Signed in as</div>
+              <div className="max-w-[14rem] truncate text-sm font-medium">{me.email}</div>
             </div>
+          </div>
+        </div>
+        <PhoneNav items={items} section={section} />
+      </header>
+
+      <div className="mx-auto max-w-6xl px-4 pt-5 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] sm:px-6 md:flex md:items-start md:gap-8 md:pt-6">
+        <SideNav items={items} section={section} />
+        <main className="min-w-0 max-w-4xl flex-1" id="admin-section">
+          {section === "overview" ? (
+            <Overview summary={summary} />
+          ) : section === "connections" ? (
+            <Connections onChanged={() => void status.reload()} />
+          ) : section === "users" ? (
+            <Users users={users} />
           ) : (
-            <button
-              disabled={!info || !!busy}
-              onClick={() => setConfirm(a.id)}
-              className={`mt-3 rounded-lg border px-3 py-1.5 text-sm font-medium disabled:opacity-40 ${a.danger ? "border-rose-200 text-rose-600 hover:bg-rose-50" : "border-line hover:bg-paper"}`}
-            >
-              {busy === a.id ? "Working…" : a.button}
-            </button>
+            <DataSection data={data} />
           )}
-        </section>
-      ))}
+        </main>
+      </div>
     </div>
   );
 }
 
-function LoadState({ error, onRetry }: { error: string | null; onRetry: () => void }) {
-  if (!error) return <p className="text-sm text-muted">Loading…</p>;
+/** Wider screens: a column of sections, each with a short status line. */
+function SideNav({ items, section }: { items: NavItem[]; section: Section }) {
   return (
-    <p className="flex flex-wrap items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">
-      {error}
-      <button onClick={onRetry} className="font-medium underline underline-offset-2">Try again</button>
-    </p>
+    <nav aria-label="Admin sections" className="sticky top-6 hidden w-[220px] shrink-0 md:block">
+      <ul className="space-y-1">
+        {items.map((it) => {
+          const active = it.id === section;
+          return (
+            <li key={it.id}>
+              <SectionLink
+                to={it.id}
+                current={active}
+                className={`group flex items-center gap-3 rounded-xl px-3 py-2.5 transition ${active ? "bg-white text-ink shadow-sm ring-1 ring-line" : "text-ink/75 hover:bg-white/70 hover:text-ink"} ${ring}`}
+              >
+                <span className={`grid size-9 shrink-0 place-items-center rounded-lg transition ${active ? "bg-ink text-white" : "bg-white text-muted ring-1 ring-line group-hover:text-ink"}`}>
+                  <Icon d={it.icon} className="size-[18px]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-semibold">{it.label}</span>
+                  <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
+                    {it.meta ? (
+                      <>
+                        {it.meta.tone && <Dot tone={it.meta.tone} className="size-1.5" />}
+                        <span className="truncate">{it.meta.text || "\u00a0"}</span>
+                      </>
+                    ) : (
+                      <span className="block h-3 w-20 animate-pulse rounded bg-gray-200/80" aria-hidden />
+                    )}
+                  </span>
+                </span>
+              </SectionLink>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  );
+}
+
+/** Phones and small tablets: a row of sections under the title that scrolls sideways (the page itself never does). */
+function PhoneNav({ items, section }: { items: NavItem[]; section: Section }) {
+  const activeRef = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [section]);
+  return (
+    <nav aria-label="Admin sections" className="md:hidden">
+      {/* relative: keeps the pills' absolutely positioned screen-reader labels inside this scrolling row (else they widen the page). */}
+      <ul className="relative mx-auto flex max-w-6xl gap-2 overflow-x-auto px-4 pb-3 [scrollbar-width:none] sm:px-6 [&::-webkit-scrollbar]:hidden">
+        {items.map((it) => {
+          const active = it.id === section;
+          const chip = it.meta?.short;
+          return (
+            <li key={it.id} className="shrink-0">
+              <SectionLink
+                to={it.id}
+                current={active}
+                ref={active ? activeRef : undefined}
+                className={`flex min-h-11 items-center gap-2 rounded-full px-4 text-sm font-medium whitespace-nowrap transition ${active ? "bg-ink text-white shadow-sm" : "bg-paper text-ink/80 ring-1 ring-line hover:text-ink"} ${ring}`}
+              >
+                <Icon d={it.icon} className="size-4" />
+                {it.label}
+                {it.meta?.tone && it.meta.tone !== "ok" && it.meta.tone !== "off" ? (
+                  <span className={`grid h-5 min-w-5 place-items-center rounded-full px-1.5 text-[11px] font-bold ${it.meta.tone === "bad" ? "bg-rose-500 text-white" : "bg-amber-400 text-ink"}`}>
+                    {chip ?? "!"}
+                    <span className="sr-only"> {it.meta.text}</span>
+                  </span>
+                ) : chip ? (
+                  <span className={`grid h-5 min-w-5 place-items-center rounded-full px-1.5 text-[11px] font-semibold ${active ? "bg-white/20 text-white" : "bg-white text-muted ring-1 ring-line"}`}>
+                    {chip}
+                    <span className="sr-only"> {it.meta?.text}</span>
+                  </span>
+                ) : null}
+              </SectionLink>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
   );
 }

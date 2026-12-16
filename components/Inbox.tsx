@@ -11,7 +11,7 @@ import { Composer, type Outgoing } from "./Composer";
 import { useBlockFileDrop } from "./useBlockFileDrop";
 import MessageText from "./MessageText";
 import { MediaViewerProvider, useMediaItems } from "./MediaViewer";
-import { Logo } from "./Logo";
+import { SideRail } from "./SideRail";
 
 type Filter = "all" | Platform;
 
@@ -284,6 +284,12 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   // Coming back from "Continue with Facebook": reopen Settings with the result.
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
+    // Opened from Messenger / Telegram in another page's side rail: show that platform's chats.
+    const f = q.get("filter");
+    if (f === "messenger" || f === "telegram") {
+      setFilter(f);
+      window.history.replaceState(null, "", "/");
+    }
     // Opened from the dashboard's "Most active chats": jump straight into that chat.
     const chat = q.get("chat");
     if (chat) {
@@ -665,34 +671,16 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
 
   return (
     <div className="flex h-dvh overflow-hidden">
-      {/* Rail */}
-      <nav className="hidden w-[72px] shrink-0 flex-col items-center gap-2 border-r border-line bg-white py-4 sm:flex">
-        <Logo className="mb-3 size-10 shrink-0" />
-        <RailButton active={filter === "all"} onClick={() => setFilter("all")} label="All chats" badge={unreadBy.all}>
-          <Icon d={paths.inbox} />
-        </RailButton>
-        <RailButton active={filter === "messenger"} onClick={() => setFilter("messenger")} label="Messenger" badge={unreadBy.messenger}>
-          <PlatformIcon platform="messenger" className="size-5 text-messenger" />
-        </RailButton>
-        <RailButton active={filter === "telegram"} onClick={() => setFilter("telegram")} label="Telegram" badge={unreadBy.telegram}>
-          <PlatformIcon platform="telegram" className="size-5 text-telegram" />
-        </RailButton>
-        <a href="/dashboard" title="Dashboard: message stats" aria-label="Dashboard" className="grid size-11 place-items-center rounded-xl text-muted transition hover:bg-paper">
-          <Icon d={paths.chart} />
-        </a>
-        <div className="flex-1" />
-        {user.role === "admin" && (
-          <a href="/admin" title="Admin: API apps & users" aria-label="Admin" className="grid size-11 place-items-center rounded-xl text-muted transition hover:bg-paper">
-            <Icon d={paths.shield} />
-          </a>
-        )}
-        <RailButton active={showSettings} onClick={() => setShowSettings(true)} label="Settings" dot={noneConnected ? "amber" : undefined}>
-          <Icon d={paths.settings} />
-        </RailButton>
-        <button onClick={() => setShowSettings(true)} title={`${user.name} (${user.email})`} aria-label="Account" className="mt-1 rounded-full">
-          <UserAvatar name={user.name} src={user.avatarUrl} className="size-9 text-xs" />
-        </button>
-      </nav>
+      {/* Rail (shared with Dashboard and Admin) */}
+      <SideRail
+        active={showSettings ? "settings" : filter}
+        isAdmin={user.role === "admin"}
+        user={user}
+        unread={unreadBy}
+        onFilter={setFilter}
+        onSettings={() => setShowSettings(true)}
+        settingsDot={Boolean(noneConnected)}
+      />
 
       {/* Conversation list */}
       <aside className={`${active ? "hidden md:flex" : "flex"} w-full shrink-0 flex-col border-r border-line bg-white md:w-[340px]`}>
@@ -840,16 +828,6 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
 
       {showSettings && <SettingsPanel user={user} status={status} flash={flash} onClose={() => { setShowSettings(false); setFlash(null); }} onRefresh={loadStatus} onUserChange={setUser} />}
     </div>
-  );
-}
-
-function RailButton({ active, onClick, label, badge, dot, children }: { active: boolean; onClick: () => void; label: string; badge?: number; dot?: "amber"; children: React.ReactNode }) {
-  return (
-    <button onClick={onClick} title={label} aria-label={label} className={`relative grid size-11 place-items-center rounded-xl transition ${active ? "bg-paper text-ink" : "text-muted hover:bg-paper"}`}>
-      {children}
-      {!!badge && <span className="absolute -top-0.5 -right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">{badge > 99 ? "99+" : badge}</span>}
-      {dot && <span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-amber-500" />}
-    </button>
   );
 }
 

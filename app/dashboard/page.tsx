@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import Dashboard from "@/components/Dashboard";
 import { PhoneTabBar, PhoneTabBarSpace } from "@/components/PhoneTabBar";
+import { SideRail } from "@/components/SideRail";
 import { getCurrentUser } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
@@ -11,8 +12,14 @@ export default async function DashboardPage() {
   if (!me) redirect("/login");
   return (
     <>
-      <Dashboard />
-      <PhoneTabBarSpace />
+      {/* Wider screens: the same left menu as the inbox. Phones: the bottom bar below. */}
+      <div className="sm:flex">
+        <SideRail active="dashboard" isAdmin={me.role === "admin"} user={me} />
+        <div className="min-w-0 flex-1">
+          <Dashboard />
+          <PhoneTabBarSpace />
+        </div>
+      </div>
       <PhoneTabBar active="dashboard" isAdmin={me.role === "admin"} user={me} />
     </>
   );
