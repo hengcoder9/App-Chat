@@ -5,7 +5,7 @@
 # The built app (Next.js "standalone" output) runs fine there; only building doesn't.
 #
 # Usage (Git Bash on Windows, or any Unix shell), from the repository:
-#   CHATING_SSH=user@host [CHATING_SSH_KEY=~/.ssh/key] [CHATING_SSH_PORT=22] scripts/deploy-cpanel.sh [git ref]
+#   CHATING_SSH=user@host [CHATING_SSH_KEY=~/.ssh/key] [CHATING_SSH_PORT=22] [CHATING_SKIP_TEST=1] scripts/deploy-cpanel.sh [git ref]
 # It deploys a committed version (default HEAD); uncommitted changes are not included.
 #
 # On the server (one-time setup: README, "Deploy to cPanel"):
@@ -54,7 +54,7 @@ echo "== Uploading"
 scp -q "${SCP_OPTS[@]}" "$WORK/chating.tgz" "$CHATING_SSH:chating-release.tgz"
 
 echo "== Installing on the server"
-ssh -T "${SSH_OPTS[@]}" "$CHATING_SSH" 'bash -s' <<'REMOTE'
+ssh -T "${SSH_OPTS[@]}" "$CHATING_SSH" "SKIP_TEST=${CHATING_SKIP_TEST:-0} bash -s" <<'REMOTE'
 set -euo pipefail
 NODE="$HOME/nodejs/bin/node"
 [ -x "$NODE" ] || NODE="$(command -v node)"
@@ -76,27 +76,39 @@ if [ -f "$NEW/.next/node_modules.links" ]; then
 fi
 
 # Start it once on a spare port with an empty data folder (never the real data or settings)
-# and make sure pages answer, before switching.
-PORT=$((20000 + RANDOM % 20000))
-cd "$NEW"
-PORT=$PORT HOSTNAME=127.0.0.1 timeout 40 "$NODE" server.js > "$NEW/smoke.log" 2>&1 < /dev/null &
-TEST_PID=$! # only this test copy is stopped below, never another app on the account
-cd "$HOME"
-ok=""
-for _ in $(seq 1 30); do
-  sleep 1
-  code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/login" || true)"
-  if [ "$code" = "200" ]; then ok=1; break; fi
-done
-kill "$TEST_PID" 2>/dev/null || true
-wait "$TEST_PID" 2>/dev/null || true
-rm -rf "$NEW/data"
-if [ -z "$ok" ]; then
-  echo "The new version didn't start; nothing was changed. Its output:"
-  tail -n 30 "$NEW/smoke.log"
-  exit 1
+# and make sure pages answer, before switching. Shared hosting often allows only a few dozen threads
+# for the whole account (other apps and PHP jobs included), so the test copy uses as few as Node can.
+if [ "${SKIP_TEST:-}" = "1" ]; then
+  echo "Skipping the test start (CHATING_SKIP_TEST=1)."
+else
+  PORT=$((20000 + RANDOM % 20000))
+  cd "$NEW"
+  PORT=$PORT HOSTNAME=127.0.0.1 UV_THREADPOOL_SIZE=1 timeout 40 "$NODE" --v8-pool-size=1 server.js > "$NEW/smoke.log" 2>&1 < /dev/null &
+  TEST_PID=$! # only this test copy is stopped below, never another app on the account
+  cd "$HOME"
+  ok=""
+  for _ in $(seq 1 30); do
+    sleep 1
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/login" || true)"
+    if [ "$code" = "200" ]; then ok=1; break; fi
+    kill -0 "$TEST_PID" 2>/dev/null || break # it already stopped
+  done
+  kill "$TEST_PID" 2>/dev/null || true
+  wait "$TEST_PID" 2>/dev/null || true
+  rm -rf "$NEW/data"
+  if [ -z "$ok" ]; then
+    if grep -qE "uv_thread_create|Resource temporarily unavailable|pthread_create" "$NEW/smoke.log"; then
+      echo "The hosting account is at its process/thread limit (other apps and PHP jobs use it too), so the"
+      echo "new version couldn't be test-started. Nothing was changed. Try again in a minute, or run with"
+      echo "CHATING_SKIP_TEST=1 to install without the test start."
+      exit 2
+    fi
+    echo "The new version didn't start; nothing was changed. Its output:"
+    tail -n 30 "$NEW/smoke.log"
+    exit 1
+  fi
+  rm -f "$NEW/smoke.log"
 fi
-rm -f "$NEW/smoke.log"
 
 # Real data and settings, then switch (Passenger restarts the app on its next request).
 ln -s "$HOME/chating-data" "$NEW/data"
