@@ -6,6 +6,7 @@ import { signOut } from "./auth-client";
 import { FacebookCard, TelegramAccountCard } from "./ConnectCards";
 import { Icon, PlatformIcon, paths, platformBg } from "./icons";
 import { UserAvatar, toAvatarDataUrl } from "./UserAvatar";
+import { KHMER_FONTS, currentKhmerFont, setKhmerFont, type KhmerFontId } from "./khmer-fonts";
 
 export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserChange }: { user: SessionUser; status: AppStatus | null; flash?: string | null; onClose: () => void; onRefresh: () => void; onUserChange: (u: SessionUser) => void }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -72,6 +73,8 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
             webhook={`${origin}/api/webhooks/telegram`}
           />
 
+          <KhmerFontPicker />
+
           {status?.demo && (
             <section className="rounded-2xl border border-line p-4">
               <h3 className="font-semibold">Sample chats</h3>
@@ -87,6 +90,36 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
         </div>
       </div>
     </div>
+  );
+}
+
+/** Which font Khmer text uses, on this device. Each choice previews in its own font. */
+function KhmerFontPicker() {
+  const [font, setFont] = useState<KhmerFontId>(() => (typeof document === "undefined" ? "kantumruy" : currentKhmerFont()));
+  const varOf: Record<KhmerFontId, string> = { kantumruy: "--font-kantumruy", noto: "--font-noto-khmer", hanuman: "--font-hanuman", koh: "--font-koh-santepheap" };
+  return (
+    <section className="rounded-2xl border border-line p-4">
+      <h3 className="font-semibold">Khmer font</h3>
+      <p className="mt-1 text-sm text-muted">The font for Khmer text in chats, on this device.</p>
+      <div className="mt-3 grid gap-2 sm:grid-cols-2">
+        {KHMER_FONTS.map((f) => (
+          <button
+            key={f.id}
+            onClick={() => {
+              setKhmerFont(f.id);
+              setFont(f.id);
+            }}
+            className={`rounded-xl border px-3 py-2 text-left transition ${font === f.id ? "border-messenger bg-messenger/5 ring-1 ring-messenger/30" : "border-line hover:bg-paper"}`}
+          >
+            <span className="block text-lg leading-snug" style={{ fontFamily: `var(${varOf[f.id]}), var(--font-inter)` }}>
+              សួស្តី អរគុណ
+            </span>
+            <span className="block text-xs font-medium">{f.name}</span>
+            <span className="block text-[11px] text-muted">{f.note}</span>
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }
 

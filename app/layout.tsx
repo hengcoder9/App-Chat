@@ -1,9 +1,20 @@
 import type { Metadata, Viewport } from "next";
-import { Inter } from "next/font/google";
+import { Hanuman, Inter, Kantumruy_Pro, Koh_Santepheap, Noto_Sans_Khmer } from "next/font/google";
 import { NoZoom } from "@/components/NoZoom";
+import { KHMER_FONT_KEY } from "@/components/khmer-fonts";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
+// Khmer text (most chats). Only the Khmer letters come from these fonts; Latin text stays Inter.
+// The default is preloaded; the others are fetched only if someone picks one in Settings.
+const kantumruy = Kantumruy_Pro({ subsets: ["khmer"], variable: "--font-kantumruy", display: "swap" });
+const notoKhmer = Noto_Sans_Khmer({ subsets: ["khmer"], variable: "--font-noto-khmer", display: "swap", preload: false });
+const hanuman = Hanuman({ subsets: ["khmer"], variable: "--font-hanuman", display: "swap", preload: false });
+const kohSantepheap = Koh_Santepheap({ subsets: ["khmer"], weight: ["400", "700"], variable: "--font-koh-santepheap", display: "swap", preload: false });
+const fontVars = [inter, kantumruy, notoKhmer, hanuman, kohSantepheap].map((f) => f.variable).join(" ");
+
+// Applies the Khmer font picked in Settings before the page is drawn, so the text doesn't change font after loading.
+const applySavedFont = `try{var f=localStorage.getItem(${JSON.stringify(KHMER_FONT_KEY)});if(f)document.documentElement.dataset.khmerFont=f}catch(e){}`;
 
 export const metadata: Metadata = {
   title: "Chating — one inbox for Messenger & Telegram",
@@ -25,7 +36,10 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={inter.variable}>
+    <html lang="en" className={fontVars} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: applySavedFont }} />
+      </head>
       <body className="font-sans antialiased">
         <NoZoom />
         {children}
