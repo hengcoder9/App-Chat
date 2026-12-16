@@ -7,6 +7,7 @@ import { deleteConversation, getConversation, getMeta, isTransientError, listCon
 import type { Attachment, FacebookPage, FacebookPageInfo, MessengerSetup, PlatformStatus } from "../types";
 import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg } from "../config";
+import { fbAvatarUrl } from "../fb-avatars";
 
 /*
  * Facebook Messenger Platform adapter: messages sent to Facebook Pages you manage.
@@ -324,26 +325,39 @@ interface FbMessaging {
 }
 interface FbWebhook { object: string; entry?: { id: string; messaging?: FbMessaging[] }[] }
 
-const profileCache = new Map<string, { name: string; pic?: string }>();
+const nameCache = new Map<string, string>();
 
+/** The current profile_pic link Facebook gives for this person (signed, expires in days: only lib/fb-avatars.ts uses it). */
+export async function profilePicture(psid: string, pageId: string): Promise<string | undefined> {
+  const q = new URLSearchParams({ fields: "profile_pic", access_token: await tokenFor(pageId) });
+  // Capped: a stalled Graph call would otherwise hold the photo request until the function is killed.
+  const j = await answer<{ profile_pic?: string }>(await fetch(`${graph()}/${psid}?${q}`, { signal: AbortSignal.timeout(10_000) }));
+  return j.profile_pic;
+}
+
+/**
+ * Name and photo for a chat. The photo is always our own route (when the Page is known): it serves a stored
+ * copy and fetches it from Facebook when needed, so chats never point at Facebook's expiring links.
+ */
 async function profile(psid: string, pageId?: string, knownName?: string) {
-  if (profileCache.has(psid)) return profileCache.get(psid)!;
+  const pic = pageId ? fbAvatarUrl(pageId, psid) : undefined;
+  const cached = nameCache.get(psid);
+  if (cached) return { name: cached, pic };
   const known = await getConversation(`messenger:${psid}`);
   if (known && known.title !== "Messenger user") {
-    const p = { name: known.title, pic: known.avatarUrl };
-    profileCache.set(psid, p);
-    return p;
+    nameCache.set(psid, known.title);
+    return { name: known.title, pic: pic ?? known.avatarUrl };
   }
   try {
-    const j = await gget<{ first_name?: string; last_name?: string; name?: string; profile_pic?: string }>(psid, {
-      fields: "first_name,last_name,profile_pic",
+    const j = await gget<{ first_name?: string; last_name?: string }>(psid, {
+      fields: "first_name,last_name",
       access_token: await tokenFor(pageId),
     });
-    const p = { name: [j.first_name, j.last_name].filter(Boolean).join(" ") || knownName || "Messenger user", pic: j.profile_pic };
-    profileCache.set(psid, p);
-    return p;
+    const name = [j.first_name, j.last_name].filter(Boolean).join(" ") || knownName || "Messenger user";
+    if (name !== "Messenger user") nameCache.set(psid, name);
+    return { name, pic };
   } catch {
-    return { name: knownName || "Messenger user" };
+    return { name: knownName || "Messenger user", pic };
   }
 }
 
