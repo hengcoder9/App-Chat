@@ -168,7 +168,7 @@ export default function Dashboard() {
         </div>
       </header>
 
-      <main className={`mx-auto max-w-6xl space-y-5 px-4 py-6 transition-opacity ${loading && stats ? "opacity-60" : ""}`}>
+      <main className={`mx-auto max-w-6xl space-y-5 px-4 pt-6 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] transition-opacity ${loading && stats ? "opacity-60" : ""}`}>
         {!stats ? (
           <p className="text-sm text-muted">Loading…</p>
         ) : (

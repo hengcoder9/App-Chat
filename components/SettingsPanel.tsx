@@ -51,7 +51,7 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
           </div>
         </div>
 
-        <div className="space-y-4 p-5">
+        <div className="space-y-4 p-5 pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)]">
           <AccountCard
             user={user}
             telegramConnected={Boolean(status?.telegramUser.accounts?.some((a) => a.connected && (!a.ownerId || a.ownerId === user.id)))}

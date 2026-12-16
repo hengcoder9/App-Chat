@@ -21,8 +21,15 @@ body { background: var(--color-paper); color: var(--color-ink); -webkit-tap-high
   input, textarea, select { font-size: 16px !important; }
 }
 
-/* Room for the iPhone home bar under bottom bars. */
-.pb-safe { padding-bottom: max(env(safe-area-inset-bottom), 0px); }
+/*
+ * iPhone home bar and notch (env() only reports them because the viewport has viewport-fit=cover).
+ * pb-safe: just the home bar. pb-bar: the home bar plus a little air, for bars at the bottom of the screen.
+ */
+.pb-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
+.pb-bar { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 0.5rem); }
+@media (min-width: 640px) { .pb-bar { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 0.75rem); } }
+/* Landscape: keep content out from under the notch. */
+body { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
 
 .scroll-thin { scrollbar-width: thin; scrollbar-color: #d1d5db transparent; }
 

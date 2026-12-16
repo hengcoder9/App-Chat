@@ -9,6 +9,7 @@ import { UserAvatar } from "./UserAvatar";
 import { AttachmentView } from "./Attachments";
 import { Composer, type Outgoing } from "./Composer";
 import { useBlockFileDrop } from "./useBlockFileDrop";
+import MessageText from "./MessageText";
 
 type Filter = "all" | Platform;
 
@@ -614,7 +615,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
         </ul>
 
         {/* Phones: the side rail is hidden, so its links live in a bottom bar. */}
-        <nav className="pb-safe flex shrink-0 border-t border-line bg-white sm:hidden">
+        <nav className="pb-bar flex shrink-0 gap-1 border-t border-line/70 bg-white/85 px-3 pt-2 backdrop-blur-xl backdrop-saturate-150 sm:hidden">
           <TabLink label="Chats" active onClick={() => setFilter("all")} badge={unreadBy.all}>
             <Icon d={paths.inbox} className="size-6" />
           </TabLink>
@@ -678,15 +679,16 @@ function RailButton({ active, onClick, label, badge, dot, children }: { active: 
 function TabLink({ label, href, onClick, active, badge, dot, children }: { label: string; href?: string; onClick?: () => void; active?: boolean; badge?: number; dot?: "amber"; children: React.ReactNode }) {
   const body = (
     <>
-      <span className="relative">
+      {/* The current tab sits on a soft pill. */}
+      <span className={`relative grid h-8 w-14 place-items-center rounded-full transition-colors duration-200 ${active ? "bg-messenger/12 text-messenger" : "group-active:bg-paper"}`}>
         {children}
-        {!!badge && <span className="absolute -top-1.5 -right-2.5 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white">{badge > 99 ? "99+" : badge}</span>}
-        {dot && <span className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-2 ring-white" />}
+        {!!badge && <span className="absolute -top-1 right-1 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white ring-2 ring-white">{badge > 99 ? "99+" : badge}</span>}
+        {dot && <span className="absolute top-0 right-3 size-2.5 rounded-full bg-amber-500 ring-2 ring-white" />}
       </span>
-      <span className="text-[11px] font-medium">{label}</span>
+      <span className={`text-[11px] tracking-tight ${active ? "font-semibold text-ink" : "font-medium"}`}>{label}</span>
     </>
   );
-  const cls = `flex min-h-14 flex-1 flex-col items-center justify-center gap-0.5 py-1.5 ${active ? "text-ink" : "text-muted"}`;
+  const cls = `group flex min-h-[58px] flex-1 flex-col items-center justify-center gap-1 rounded-2xl ${active ? "text-ink" : "text-muted"}`;
   return href ? (
     <a href={href} className={cls}>{body}</a>
   ) : (
@@ -818,7 +820,7 @@ function ChatView({
                   {m.senderName && !out && (!prev || prev.senderName !== m.senderName || newDay) && <div className="mb-0.5 ml-3 text-[11px] font-medium text-muted">{m.senderName}</div>}
                   <div className={`rounded-2xl px-3.5 py-2 text-[14.5px] leading-snug shadow-sm ${out ? `${outBubble} rounded-br-md` : "rounded-bl-md bg-white"} ${m.status === "failed" ? "opacity-60" : ""}`}>
                     {m.attachments?.map((a, k) => <AttachmentView key={k} a={a} out={out} />)}
-                    {m.text && <p className="break-words whitespace-pre-wrap">{m.text}</p>}
+                    {m.text && <MessageText text={m.text} className="break-words whitespace-pre-wrap" />}
                     <div className={`mt-0.5 flex items-center justify-end gap-1 text-[10.5px] ${out ? "text-white/70" : "text-muted"}`}>
                       {new Date(m.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                       {out && m.status === "sending" && <Icon d={paths.clock} className="size-3" />}

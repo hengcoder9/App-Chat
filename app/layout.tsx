@@ -18,6 +18,8 @@ export const viewport: Viewport = {
   maximumScale: 1,
   userScalable: false,
   interactiveWidget: "resizes-content",
+  // Fill the whole screen; bars keep clear of the iPhone home bar and notch with env(safe-area-inset-*).
+  viewportFit: "cover",
   themeColor: "#ffffff",
 };
 

@@ -263,8 +263,8 @@ export function Composer({
   const canSend = !busy && (Boolean(text.trim()) || Boolean(file));
 
   return (
-    <footer className="pb-safe border-t border-line bg-white px-2 pt-2 sm:px-4 sm:pt-3">
-      <div className="pb-2 sm:pb-3">
+    <footer className="pb-bar border-t border-line bg-white px-2 pt-2 sm:px-4 sm:pt-3">
+      <div>
       {error && (
         <div role="alert" className="mb-2 flex items-start gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
           <span className="flex-1">{error}</span>

@@ -81,7 +81,7 @@ export default function AdminPanel({ me }: { me: SessionUser }) {
           ))}
         </nav>
       </header>
-      <main className="mx-auto max-w-4xl px-4 py-6">{tab === "apps" ? <ApiApps /> : <Users />}</main>
+      <main className="mx-auto max-w-4xl px-4 pt-6 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)]">{tab === "apps" ? <ApiApps /> : <Users />}</main>
     </div>
   );
 }
