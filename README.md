@@ -141,6 +141,44 @@ Notes:
 - There's no always-on process on Vercel: open inboxes check for news every few seconds, and that also fetches new Telegram messages.
 - The free plans (Vercel Hobby, Blob, Atlas M0) are enough for a small team. Each open inbox makes a request every few seconds.
 
+## Deploy to cPanel (Passenger)
+
+On cPanel hosting that runs Node.js apps with Passenger, the app keeps everything on the server, like on a PC:
+`data/db.json` plus stored files, no MongoDB or Blob. Next.js 16 can't be *built* on servers with glibc older
+than 2.29 (common on cPanel), so `scripts/deploy-cpanel.sh` builds on your computer and uploads the result.
+
+One-time setup, over SSH (replace `<user>` and `<your-domain>`):
+1. Node.js 20+ on the server, e.g. unpacked in `~/nodejs` (the script uses `~/nodejs/bin/node`, else `node` on the PATH).
+2. A (sub)domain in cPanel, e.g. `chats.example.com` with document root `~/<your-domain>`, and an SSL certificate (AutoSSL).
+3. `mkdir -m 700 ~/chating-data`. To bring data from Vercel, run `node scripts/cloud-to-files.mjs <file with MONGODB_URI and BLOB_READ_WRITE_TOKEN> <folder>` on your computer and upload that folder's contents into it.
+4. Deploy once (below), then create `~/chating-app/.env` (`chmod 600`):
+   `AUTH_SECRET=` (the value used before, if you move data), `PUBLIC_URL=https://<your-domain>`, and any of the variables above.
+   Don't set `MONGODB_URI` or `BLOB_READ_WRITE_TOKEN` here.
+5. `~/<your-domain>/.htaccess`:
+   ```apache
+   RewriteEngine On
+   RewriteCond %{HTTPS} off
+   RewriteCond %{REQUEST_URI} !^/\.well-known/
+   RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+   PassengerEnabled on
+   PassengerAppType node
+   PassengerStartupFile start.js
+   PassengerAppRoot /home/<user>/chating-app
+   PassengerNodejs /home/<user>/nodejs/bin/node
+   PassengerAppEnv production
+   PassengerFriendlyErrorPages off
+   ```
+6. Point the Telegram bot webhook and Meta (domains, Login redirect, webhook) at the new address, as in the sections above.
+
+Deploy or update (from Git Bash or any Unix shell, a committed version):
+```bash
+CHATING_SSH=<user>@<ssh host> CHATING_SSH_KEY=~/.ssh/<key> scripts/deploy-cpanel.sh   # [git ref], default HEAD
+```
+It builds, uploads, test-starts the new version with empty data, then swaps it in (`~/chating-app.previous` keeps the
+old one) and restarts the app. Leases are files in `~/chating-data/leases`, so even when Passenger briefly runs two
+copies, only one uses a Telegram login at a time.
+
 ## How it works
 
 ```

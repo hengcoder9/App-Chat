@@ -2,6 +2,8 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   devIndicators: false,
+  // A self-contained server in .next/standalone, for hosting without Vercel (cPanel with Passenger: scripts/deploy-cpanel.sh).
+  output: "standalone",
   // GramJS (Telegram MTProto client) runs in Node and should not be bundled.
   // Its subpaths loaded through createRequire (telegram/events, telegram/client/uploads) are
   // also required by the package's own entry with plain require() calls, so tracing includes them.

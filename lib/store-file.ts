@@ -5,8 +5,9 @@ import type { Conversation, InboxEvent, Message, User } from "./types";
 
 /*
  * JSON-file driver: data/db.json, kept in memory and written 150 ms after a change.
- * For one machine and one process only (your PC). Short-lived values, leases and events
- * live in memory: nothing else can see them, so they don't need to be shared.
+ * For one machine (your PC, or one hosting account). Short-lived values and events live in memory.
+ * Leases are files (data/leases), so even two copies of the app on the same machine never use the same
+ * Telegram login at once.
  */
 
 interface DB {
@@ -65,6 +66,61 @@ function save() {
 
 /** Copies, so callers can't change stored objects without saving them (the Mongo driver behaves the same). */
 const copy = <T>(v: T): T => (v === undefined ? v : structuredClone(v));
+
+const LEASES = path.join(process.cwd(), "data", "leases");
+type HeldLease = { owner: string; until: number };
+
+/**
+ * Read-modify-write of one lease file (data/leases/<name>.json) while holding a lock directory:
+ * mkdir is atomic, also between processes. `decide` says whether the lease is ours and what to store
+ * (an object to write, null to delete it, undefined to leave it).
+ */
+async function withLeaseFile(name: string, decide: (held: HeldLease | null) => { ok: boolean; write?: HeldLease | null }): Promise<boolean> {
+  const file = path.join(LEASES, `${name.replace(/[^a-zA-Z0-9@._-]/g, "_")}.json`);
+  const lock = `${file}.lock`;
+  fs.mkdirSync(LEASES, { recursive: true });
+  for (let i = 0; ; i++) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      // A copy that stopped while holding the lock leaves it behind: a few seconds old means stale.
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 5_000) {
+          fs.rmdirSync(lock);
+          continue;
+        }
+      } catch {
+        continue; // removed meanwhile: try again
+      }
+      if (i >= 50) return false; // treated as busy; callers wait and retry
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  try {
+    let held: HeldLease | null = null;
+    try {
+      held = JSON.parse(fs.readFileSync(file, "utf8")) as HeldLease;
+    } catch {
+      /* no lease */
+    }
+    const d = decide(held);
+    if (d.ok && d.write === null) fs.rmSync(file, { force: true });
+    else if (d.ok && d.write) {
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(d.write));
+      fs.renameSync(tmp, file);
+    }
+    return d.ok;
+  } finally {
+    try {
+      fs.rmdirSync(lock);
+    } catch {
+      /* already gone */
+    }
+  }
+}
 
 function kvLive(key: string) {
   const e = st.kv.get(key);
@@ -199,16 +255,16 @@ export const fileDriver: Driver = {
     st.kv.delete(key);
     return true;
   },
+  // Leases are files, not memory: a web server (Passenger) may briefly run two copies of the app, e.g. while
+  // restarting, and a Telegram login must never be used by both (Telegram ends it: AUTH_KEY_DUPLICATED).
   async tryLease(name, owner, ttlMs) {
-    const key = `lease:${name}`;
-    const e = kvLive(key);
-    if (e && e.value !== owner) return false;
-    st.kv.set(key, { value: owner, until: Date.now() + ttlMs });
-    return true;
+    return withLeaseFile(name, (held) => {
+      if (held && held.owner !== owner && held.until > Date.now()) return { ok: false };
+      return { ok: true, write: { owner, until: Date.now() + ttlMs } };
+    });
   },
   async releaseLease(name, owner) {
-    const key = `lease:${name}`;
-    if (st.kv.get(key)?.value === owner) st.kv.delete(key);
+    await withLeaseFile(name, (held) => (held?.owner === owner ? { ok: true, write: null } : { ok: false }));
   },
 
   async appendEvent(event) {
