@@ -37,6 +37,8 @@ export function tgKeys(acct: string) {
     /** The Telegram user id, so signing in to the same account again replaces it instead of adding it twice. */
     uid: `telegramUser.uid${s}`,
     owner: `telegramUser.owner${s}`,
+    /** When it was signed in (shown in Settings with the owner's name). */
+    connectedAt: `telegramUser.connectedAt${s}`,
     error: `telegramUser.error${s}`,
     syncLast: `tg.sync.lastAt${s}`,
     syncError: `tg.sync.error${s}`,

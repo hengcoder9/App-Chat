@@ -8,13 +8,18 @@ import { telegramStatus } from "@/lib/platforms/telegram";
 import { telegramUserStatus } from "@/lib/platforms/telegram-user";
 import type { AppStatus } from "@/lib/types";
 import { cfg } from "@/lib/config";
+import { listUsers } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  const [telegram, telegramUser, messenger] = await Promise.all([telegramStatus(), telegramUserStatus(), messengerStatus(auth.role === "admin")]);
+  const [telegram, telegramUser, messenger, users] = await Promise.all([telegramStatus(), telegramUserStatus(), messengerStatus(auth.role === "admin"), listUsers()]);
+  // Who connected each Telegram account and Facebook Page, by name (Settings shows it next to them).
+  const nameOf = (id?: string) => (id ? users.find((u) => u.id === id)?.name : undefined);
+  telegramUser.accounts = telegramUser.accounts.map((a) => ({ ...a, ownerName: nameOf(a.ownerId) }));
+  messenger.pages = messenger.pages.map((p) => ({ ...p, connectedByName: nameOf(p.connectedBy) }));
   const missing = missingDeployEnv();
   const status: AppStatus & { uploads: "blob" | "form"; setupError?: string } = {
     telegram,

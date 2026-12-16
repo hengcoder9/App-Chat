@@ -7,6 +7,19 @@ import { MessengerIcon, TelegramIcon } from "./icons";
 const input = "w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-telegram focus:ring-4 focus:ring-telegram/10";
 const code = "[&_code]:rounded [&_code]:bg-paper [&_code]:px-1 [&_code]:text-[12px]";
 
+/** "Connected by Dara · 16 Dec": who connected an account and when, as far as it was recorded. */
+function ConnectedBy({ name, at }: { name?: string; at?: number }) {
+  if (!name && !at) return null;
+  const date = at ? new Date(at) : null;
+  const when = date?.toLocaleDateString(undefined, { day: "numeric", month: "short", ...(date.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}) });
+  return (
+    <div className="truncate text-[11px] text-muted/80">
+      {name ? `Connected by ${name}` : "Connected"}
+      {when ? ` · ${when}` : ""}
+    </div>
+  );
+}
+
 function Badge({ ok, text }: { ok: boolean; text: string }) {
   return <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${ok ? "bg-emerald-50 text-emerald-700" : "bg-gray-100 text-muted"}`}>{text}</span>;
 }
@@ -135,6 +148,7 @@ export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["
                 <div className={`text-xs ${a.connected && !a.syncError ? "text-muted" : "text-amber-700"}`}>
                   {a.connected ? a.syncError ?? "Connected · replies are sent as this account" : a.error ?? "Signed out. Sign in again with the same account to restore it."}
                 </div>
+                <ConnectedBy name={a.ownerName} at={a.connectedAt} />
               </div>
               {isAdmin && (
                 <button
@@ -380,6 +394,7 @@ export function FacebookCard({ s, isAdmin, flash, webhook, onChanged }: { s?: Ap
                   <div className={`text-xs ${problem ? "text-rose-600" : "text-muted"}`}>
                     {problem ?? (p.subscribed ? `Receiving messages${p.checkedAt ? ` · checked ${ago(p.checkedAt)}` : ""}` : "Not checked yet")}
                   </div>
+                  <ConnectedBy name={p.connectedByName} at={p.connectedAt} />
                 </div>
                 {isAdmin && (
                   <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">

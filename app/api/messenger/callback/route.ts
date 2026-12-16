@@ -26,7 +26,7 @@ export async function GET(req: Request) {
   const code = url.searchParams.get("code");
   if (!code) return back("Facebook didn't return a login code.");
   try {
-    const pages = await completeFacebookLogin(code, redirectUri(req));
+    const pages = await completeFacebookLogin(code, redirectUri(req), me.id);
     return back(`ok:${pages.map((p) => p.name).join(", ")}`);
   } catch (e) {
     return back((e as Error).message);

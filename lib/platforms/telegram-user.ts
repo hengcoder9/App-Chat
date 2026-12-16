@@ -1729,7 +1729,7 @@ export async function logoutTelegramUser(acct: string): Promise<void> {
     L.wake();
     await withTimeout(L.queue, LIVE_MSG_MS + 5_000, "Stopping live updates").catch(() => {});
   }
-  await Promise.all([K.session, K.me, K.uid, K.owner, K.error, K.syncLast, K.syncError, K.folders, K.foldersAt, K.muteDefaults].map((k) => deleteMeta(k)));
+  await Promise.all([K.session, K.me, K.uid, K.owner, K.connectedAt, K.error, K.syncLast, K.syncError, K.folders, K.foldersAt, K.muteDefaults].map((k) => deleteMeta(k)));
   for (const conv of await listConversations()) if (conv.platform === "telegram" && conv.source === "user" && accountOf(conv) === acct) await deleteConversation(conv.id);
   for (const prefix of [K.hist, K.peer, K.top, K.readPending, K.want]) await deleteMeta(prefix, true);
   if (acct !== MAIN) await lockLogin(async () => saveAccounts((await listAccounts()).filter((a) => a !== acct)));
@@ -1751,7 +1751,7 @@ type AppStatusTelegramUser = PlatformStatus & {
 
 async function accountStatus(acct: string): Promise<TelegramAccountStatus> {
   const K = tgKeys(acct);
-  const [session, me, error, ownerId, lastSync, syncError] = await Promise.all([K.session, K.me, K.error, K.owner, K.syncLast, K.syncError].map((k) => getMeta(k)));
+  const [session, me, error, ownerId, lastSync, syncError, connectedAt] = await Promise.all([K.session, K.me, K.error, K.owner, K.syncLast, K.syncError, K.connectedAt].map((k) => getMeta(k)));
   const connected = Boolean(session);
   return {
     id: acct,
@@ -1761,6 +1761,7 @@ async function accountStatus(acct: string): Promise<TelegramAccountStatus> {
     live: connected && Boolean(liveBy[acct]?.active),
     error: connected ? undefined : (error as string | undefined),
     ownerId: ownerId as string | undefined,
+    connectedAt: connectedAt ? Number(connectedAt) : undefined,
     lastSync: lastSync as number | undefined,
     syncError: connected ? (syncError as string | undefined) : undefined,
   };
@@ -1936,6 +1937,7 @@ async function complete(doc: LoginDoc): Promise<TelegramLoginState> {
     await setMeta(K.session, doc.session);
     if (doc.ownerId) await setMeta(K.owner, doc.ownerId);
     else await deleteMeta(K.owner);
+    await setMeta(K.connectedAt, Date.now());
     if (doc.me) await setMeta(K.me, doc.me);
     if (doc.uid) await setMeta(K.uid, doc.uid);
     // A fresh start: the first sync runs at the next inbox poll and has inboxes reload.

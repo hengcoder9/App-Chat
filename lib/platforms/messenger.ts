@@ -158,7 +158,8 @@ export function facebookLoginUrl(redirectUri: string, state: string) {
  * Exchanges the OAuth code, stores every Page the person picked, and subscribes them to webhooks.
  * Their recent chats are imported after the response (after()), so call it while handling a request.
  */
-export async function completeFacebookLogin(code: string, redirectUri: string): Promise<FacebookPage[]> {
+/** `userId`: the app user connecting the Pages, shown on them in Settings. */
+export async function completeFacebookLogin(code: string, redirectUri: string, userId?: string): Promise<FacebookPage[]> {
   const short = await gget<{ access_token: string }>("oauth/access_token", {
     client_id: appId(),
     client_secret: appSecret(),
@@ -184,7 +185,7 @@ export async function completeFacebookLogin(code: string, redirectUri: string): 
   for (const a of accounts.data) {
     const sub = await subscribe(a.id, a.access_token);
     if (!sub.subscribed) console.error(`[messenger] subscribe ${a.name} failed:`, sub.subscribeError ?? sub.tokenError);
-    const page: FacebookPage = { id: a.id, name: a.name, picture: a.picture?.data?.url, token: seal(a.access_token), connectedAt: Date.now(), checkedAt: Date.now(), ...sub };
+    const page: FacebookPage = { id: a.id, name: a.name, picture: a.picture?.data?.url, token: seal(a.access_token), connectedAt: Date.now(), connectedBy: userId, checkedAt: Date.now(), ...sub };
     pages.push(page);
     added.push(page);
   }

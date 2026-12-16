@@ -113,7 +113,10 @@ export interface TelegramAccount {
   connected: boolean;
   /** Why its session was dropped: sign in again. */
   error?: string;
+  /** The app user who signed this account in, and when (missing for accounts connected before this was recorded). */
   ownerId?: string;
+  ownerName?: string;
+  connectedAt?: number;
   lastSync?: number;
   syncError?: string;
   /** New messages arrive over a connection kept open while inboxes are looked at (one machine only, never on Vercel). */
@@ -127,6 +130,9 @@ export interface FacebookPage {
   /** Sealed (encrypted) Page access token. Never sent to the browser. */
   token: string;
   connectedAt: number;
+  /** The app user who connected it (missing for Pages connected before this was recorded); the name is added for the browser. */
+  connectedBy?: string;
+  connectedByName?: string;
   /** Whether the Page is subscribed to this app's webhook (messages reach the inbox), and why not. */
   subscribed?: boolean;
   subscribeError?: string;
