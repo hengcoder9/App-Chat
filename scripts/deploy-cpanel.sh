@@ -15,7 +15,7 @@
 #                            mv ~/chating-app.previous ~/chating-app && touch ~/chating-app/tmp/restart.txt
 set -euo pipefail
 
-: "${CHATING_SSH:?Set CHATING_SSH=user@host (the cPanel account's SSH login)}"
+: "${CHATING_SSH:?Set CHATING_SSH=user@host (the SSH login of the cPanel account)}"
 REF="${1:-HEAD}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=20 -p "${CHATING_SSH_PORT:-22}")
 SCP_OPTS=(-o BatchMode=yes -o ConnectTimeout=20 -P "${CHATING_SSH_PORT:-22}")
