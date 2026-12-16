@@ -1,6 +1,7 @@
 import { requireUser } from "@/lib/auth";
 import { deleteFile, readFile, usingBlob } from "@/lib/files";
 import { webmOpusToOgg } from "@/lib/ogg";
+import { canSee, notFound } from "@/lib/ownership";
 import { loadHistory, telegramMediaUrl } from "@/lib/platforms/telegram-user";
 import { sendToConversation } from "@/lib/send";
 import { MAIN } from "@/lib/tg-accounts";
@@ -22,7 +23,7 @@ export async function GET(_req: Request, ctx: Ctx) {
   if (auth instanceof Response) return auth;
   const id = decodeURIComponent((await ctx.params).id);
   const conv = await getConversation(id);
-  if (!conv) return Response.json({ error: "Not found" }, { status: 404 });
+  if (!conv || !(await canSee(auth, conv))) return notFound();
   if (conv.platform === "telegram" && conv.source === "user") {
     await loadHistory(conv).catch((e) => console.error("[telegram account] history:", (e as Error).message));
     return Response.json((await listMessages(id)).map(withMediaLinks));
@@ -93,6 +94,9 @@ export async function POST(req: Request, ctx: Ctx) {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
   const id = decodeURIComponent((await ctx.params).id);
+  // Someone else's chat answers as if it didn't exist. (A Blob upload for it expires by itself.)
+  const conv = await getConversation(id);
+  if (!conv || !(await canSee(auth, conv))) return Response.json({ error: "Conversation not found" }, { status: 404 });
 
   if ((req.headers.get("content-type") ?? "").startsWith("multipart/form-data")) {
     const declared = Number(req.headers.get("content-length") ?? 0);
@@ -116,13 +120,13 @@ export async function POST(req: Request, ctx: Ctx) {
       if (typeof prepared === "string") return bad(prepared);
       file = prepared;
     }
-    return send(id, text, file, clientIdOf(form.get("clientId")));
+    return send(id, auth.id, text, file, clientIdOf(form.get("clientId")));
   }
 
   const b = (await req.json().catch(() => ({}))) as { text?: unknown; upload?: unknown; clientId?: unknown };
   const text = typeof b.text === "string" ? b.text.trim() : "";
   const clientId = clientIdOf(b.clientId);
-  if (b.upload === undefined || b.upload === null) return send(id, text, undefined, clientId);
+  if (b.upload === undefined || b.upload === null) return send(id, auth.id, text, undefined, clientId);
 
   if (!usingBlob()) return bad("File uploads go through the message form here.");
   if (!validUpload(b.upload)) return bad("The upload wasn't described correctly. Try again.");
@@ -136,18 +140,19 @@ export async function POST(req: Request, ctx: Ctx) {
     if (data.length > MAX_UPLOAD_BYTES) return bad(TOO_BIG, 413);
     const prepared = prepareFile({ data, name: u.name, mime: u.mime }, u.voice === true, Number(u.duration), Number(u.width), Number(u.height));
     if (typeof prepared === "string") return bad(prepared);
-    return await send(id, text, prepared, clientId);
+    return await send(id, auth.id, text, prepared, clientId);
   } finally {
     await deleteFile(u.pathname);
   }
 }
 
-async function send(id: string, text: string, file?: OutgoingFile, clientId?: string): Promise<Response> {
+/** `by`: the app user sending (recorded on a sent file, see /api/files/[id]). */
+async function send(id: string, by: string, text: string, file?: OutgoingFile, clientId?: string): Promise<Response> {
   if (!text && !file) return bad("Message is empty");
   if (text.length > 4000) return bad("Message is too long (4000 max)");
   if (file && text.length > 1024) return bad("A caption can be up to 1024 characters.");
   try {
-    return Response.json(await sendToConversation(id, text, file, { clientId }));
+    return Response.json(await sendToConversation(id, text, file, { clientId, by }));
   } catch (e) {
     const msg = (e as Error).message;
     return bad(msg, msg === "Conversation not found" ? 404 : msg === "This message is already being sent." ? 409 : 500);

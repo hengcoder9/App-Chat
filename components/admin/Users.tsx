@@ -45,7 +45,9 @@ export function Users({ users }: { users: Resource<AdminUser[]> }) {
   }
 
   async function remove(u: AdminUser) {
-    if (confirm(`Delete ${u.email}? They won't be able to sign in any more. Chats are not affected.`)) await call(`/api/admin/users/${u.id}`, "DELETE", undefined, `Deleted ${u.email}.`);
+    const owns = (u.telegramAccounts ?? 0) + (u.pages ?? 0);
+    const chats = owns ? " Their Telegram accounts and Pages stay connected; only admins will see those chats." : " Chats are not affected.";
+    if (confirm(`Delete ${u.email}? They won't be able to sign in any more.${chats}`)) await call(`/api/admin/users/${u.id}`, "DELETE", undefined, `Deleted ${u.email}.`);
   }
 
   const admins = list?.filter((u) => u.role === "admin").length ?? 0;
@@ -56,7 +58,8 @@ export function Users({ users }: { users: Resource<AdminUser[]> }) {
         title="Users"
         desc={
           <>
-            Everyone here shares the same inbox. <b className="font-semibold text-ink">Admins</b> can also manage API apps, connected accounts and users.
+            Each person sees the chats of the Telegram accounts and Facebook Pages they connect, plus sample chats.{" "}
+            <b className="font-semibold text-ink">Admins</b> see every chat (bot chats too) and can also manage API apps, connected accounts and users.
           </>
         }
         actions={
@@ -100,7 +103,7 @@ export function Users({ users }: { users: Resource<AdminUser[]> }) {
               <Field label="Role">
                 {(id) => (
                   <select id={id} className={input} value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
-                    <option value="member">Member: inbox only</option>
+                    <option value="member">Member: their own chats</option>
                     <option value="admin">Admin: full access</option>
                   </select>
                 )}
@@ -142,7 +145,9 @@ export function Users({ users }: { users: Resource<AdminUser[]> }) {
                         {u.you && <span className="shrink-0 rounded-full bg-paper px-2 py-0.5 text-[11px] font-medium text-muted ring-1 ring-line">You</span>}
                       </div>
                       <div className="truncate text-xs text-muted">{u.email}</div>
-                      <div className="text-[11px] text-muted">Added {new Date(u.createdAt).toLocaleDateString()}</div>
+                      <div className="text-[11px] text-muted">
+                        Added {new Date(u.createdAt).toLocaleDateString()} · {connectedCount(u)}
+                      </div>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 pl-[3.25rem] @2xl:contents">
@@ -186,6 +191,14 @@ export function Users({ users }: { users: Resource<AdminUser[]> }) {
       </div>
     </div>
   );
+}
+
+/** "2 Telegram accounts · 1 Page", or "Nothing connected". */
+function connectedCount(u: AdminUser) {
+  const tg = u.telegramAccounts ?? 0;
+  const pages = u.pages ?? 0;
+  const parts = [tg && `${tg} Telegram account${tg === 1 ? "" : "s"}`, pages && `${pages} Page${pages === 1 ? "" : "s"}`].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "Nothing connected";
 }
 
 function RoleBadge({ role, title }: { role: AdminUser["role"]; title?: string }) {

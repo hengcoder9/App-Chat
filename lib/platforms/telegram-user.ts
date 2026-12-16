@@ -16,6 +16,7 @@ import {
   deleteMeta,
   getConversation,
   getMeta,
+  getUser,
   kvDel,
   kvGet,
   kvIncr,
@@ -99,7 +100,7 @@ const RENEW_EVERY = 15_000;
 const CONNECT_MS = 20_000;
 const DESTROY_MS = 8_000;
 
-/** App user id of the admin who connected an account (missing for connections made before this was recorded). */
+/** App user id of the person who connected an account (see lib/ownership.ts for older data without one). */
 export const telegramOwner = async (acct: string) => (await getMeta(tgKeys(acct).owner)) as string | undefined;
 
 // Loaded with Node's require so it is the same (unbundled) GramJS copy as "telegram" above;
@@ -1769,13 +1770,14 @@ async function accountStatus(acct: string): Promise<TelegramAccountStatus> {
 
 /**
  * Read from the store, plus whether this process holds a live connection (one machine only). The top-level
- * fields sum up all accounts (connected if any is); `accounts` lists each one that is signed in or needs signing in again.
+ * fields sum up the accounts (connected if any is); `accounts` lists each one that is signed in or needs signing in again.
+ * `viewerId`: whose sign-in is shown. `include`: only these accounts (a member sees just their own).
  */
-export async function telegramUserStatus(): Promise<AppStatusTelegramUser> {
+export async function telegramUserStatus(viewerId: string, include: (a: TelegramAccount) => boolean = () => true): Promise<AppStatusTelegramUser> {
   const available = telegramUserAvailable();
-  const [all, login] = await Promise.all([listAccounts().then((ids) => Promise.all(ids.map(accountStatus))), readLogin().then(publicLogin)]);
+  const [all, login] = await Promise.all([listAccounts().then((ids) => Promise.all(ids.map(accountStatus))), readLogin(viewerId).then(publicLogin)]);
   // "main" with no session and no error is just an empty slot.
-  const accounts = available ? all.filter((a) => a.connected || a.error || a.id !== MAIN) : [];
+  const accounts = available ? all.filter((a) => (a.connected || a.error || a.id !== MAIN) && include(a)) : [];
   const signedIn = accounts.filter((a) => a.connected);
   const first = signedIn[0];
   return {
@@ -1798,16 +1800,17 @@ export async function telegramUserStatus(): Promise<AppStatusTelegramUser> {
 
 /*
  * Each step is its own request, possibly on another instance, so the progress is kept in the shared
- * store (kv "tg.login", 10 minutes): the not-yet-signed-in session (sealed), phoneCodeHash, QR token…
+ * store (kv "tg.login:<app user>", 10 minutes; each app user has their own sign-in, so one person's QR
+ * code or code step is never shown to or finished by another): the not-yet-signed-in session (sealed), phoneCodeHash, QR token…
  * Each request reconnects with that session, does one step and disconnects.
  * Sign-in doesn't take the "telegram" lease: it's a different key, not yet authorized.
  * Worst case of one step ≈ CONNECT_MS + 30 s + DESTROY_MS + a few store calls ≈ 60 s.
  */
 
-const LOGIN_KEY = "tg.login";
+const loginKey = (owner: string) => `tg.login:${owner}`;
 const LOGIN_TTL = 10 * 60_000;
-/** kv: a QR check ran recently (each check is a fresh connection). */
-const LOGIN_CHECK = "tg.login.check";
+/** kv: a QR check of this user's sign-in ran recently (each check is a fresh connection). */
+const loginCheck = (owner: string) => `tg.login.check:${owner}`;
 const QR_CHECK_EVERY = 3_000;
 
 interface LoginDoc {
@@ -1824,14 +1827,15 @@ interface LoginDoc {
   qrExpires?: number;
   passwordHint?: string;
   error?: string;
-  ownerId?: string;
+  /** The app user signing in: the account's owner once sign-in succeeds. */
+  ownerId: string;
   /** Display name, once signed in. */
   me?: string;
   /** Telegram user id, once signed in. */
   uid?: string;
 }
 
-const readLogin = () => kvGet<LoginDoc>(LOGIN_KEY);
+const readLogin = (owner: string) => kvGet<LoginDoc>(loginKey(owner));
 
 /**
  * Runs a read-check-write of the sign-in progress as one step across instances (a short lock), so a
@@ -1849,8 +1853,8 @@ async function lockLogin<T>(fn: () => Promise<T>): Promise<T> {
 /** Saves the sign-in progress unless it was cancelled or restarted meanwhile. */
 function writeLogin(doc: LoginDoc): Promise<boolean> {
   return lockLogin(async () => {
-    if ((await readLogin())?.run !== doc.run) return false;
-    await kvSet(LOGIN_KEY, doc, LOGIN_TTL);
+    if ((await readLogin(doc.ownerId))?.run !== doc.run) return false;
+    await kvSet(loginKey(doc.ownerId), doc, LOGIN_TTL);
     return true;
   });
 }
@@ -1907,44 +1911,95 @@ async function afterError(client: TelegramClient, doc: LoginDoc, err: unknown): 
 
 /**
  * Which account a finished sign-in becomes: the one already signed in as this Telegram user (its session
- * is replaced, so its chats stay), else "main" if that slot is free and clean, else a new account.
+ * is replaced, so its chats stay; `existing`), else "main" if that slot is free and clean, else a new account.
  * Runs under lockLogin.
  */
-async function targetAccount(uid: string | undefined): Promise<string> {
+async function targetAccount(uid: string | undefined): Promise<{ acct: string; existing: boolean }> {
   const all = await listAccounts();
   if (uid) {
     const uids = await Promise.all(all.map((a) => getMeta(tgKeys(a).uid)));
     const same = all.find((_, i) => uids[i] != null && String(uids[i]) === uid);
-    if (same) return same;
+    if (same) return { acct: same, existing: true };
   }
-  const M = tgKeys(MAIN);
-  const [session, error, mainUid] = await Promise.all([getMeta(M.session), getMeta(M.error), getMeta(M.uid)]);
-  // A main slot whose session died keeps that account's chats: only an empty one is reused.
-  if (!session && !error && mainUid == null) return MAIN;
+  // "main" is only ever given out once: what a signed-out main account leaves behind (cached media,
+  // logged events, a half-finished clean-up) has main's keys, so a later owner of the slot would get it.
+  if (!(await mainUsed())) return { acct: MAIN, existing: false };
   let id: string;
   do id = randomBytes(4).toString("hex");
   while (all.includes(id));
   await saveAccounts([...all, id]);
-  return id;
+  return { acct: id, existing: false };
 }
+
+/** Meta flag: the "main" account slot has been signed in to at least once. */
+const MAIN_USED = "tg.main.used";
+
+/** Whether "main" was ever used. Data from before the flag: any trace of a main account counts. */
+async function mainUsed(): Promise<boolean> {
+  if (await getMeta(MAIN_USED)) return true;
+  const M = tgKeys(MAIN);
+  const traces = await Promise.all([M.session, M.error, M.uid, M.me, M.owner].map((k) => getMeta(k)));
+  // Media cached for main lies directly under media/tg/ (other accounts' files are in a subfolder).
+  const media = "tg.media.info:media/tg/";
+  const used = traces.some((v) => v != null && v !== "") || Object.keys(await metaWithPrefix(media)).some((k) => !k.slice(media.length).includes("/"));
+  if (used) await setMeta(MAIN_USED, 1);
+  return used;
+}
+
+/**
+ * Gives accounts connected before owners were recorded to `ownerId` (see lib/ownership.ts). Under the
+ * sign-in lock, with each owner read fresh, so an owner set by a sign-in at the same moment is never replaced.
+ */
+export async function backfillTelegramOwners(ownerId: string): Promise<void> {
+  await lockLogin(async () => {
+    for (const acct of await listAccounts()) {
+      const K = tgKeys(acct);
+      const [owner, session, uid, me, error] = await Promise.all([K.owner, K.session, K.uid, K.me, K.error].map((k) => getMeta(k)));
+      if (owner) continue;
+      // An unused "main" slot has no chats; it gets an owner when someone signs in to it.
+      if (!session && uid == null && !me && !error) continue;
+      await setMeta(K.owner, ownerId);
+    }
+  });
+}
+
+const TAKEN = "This Telegram account is already connected here by someone else. Ask them or an admin to sign it out first.";
 
 /** Stores the new session (after its sign-in connection is closed) and ends the sign-in. */
 async function complete(doc: LoginDoc): Promise<TelegramLoginState> {
   const acct = await lockLogin(async () => {
-    if ((await readLogin())?.run !== doc.run) return null; // cancelled or restarted meanwhile
-    const a = await targetAccount(doc.uid);
+    if ((await readLogin(doc.ownerId))?.run !== doc.run) return null; // cancelled or restarted meanwhile
+    const { acct: a, existing } = await targetAccount(doc.uid);
     const K = tgKeys(a);
+    // Each account belongs to the person who connected it: a member can't take over someone else's.
+    // An admin may renew it (e.g. after Telegram ended its session), but it stays with its owner.
+    const owner = existing ? ((await getMeta(K.owner)) as string | undefined) : undefined;
+    // An owner whose user was deleted counts as none: whoever signs in to it now becomes its owner.
+    const taken = Boolean(owner && owner !== doc.ownerId && (await getUser(owner)));
+    if (taken && (await getUser(doc.ownerId))?.role !== "admin") {
+      await kvSet(loginKey(doc.ownerId), { ...doc, step: "error", error: TAKEN, session: "" } satisfies LoginDoc, LOGIN_TTL);
+      return "taken" as const;
+    }
+    if (a === MAIN) await setMeta(MAIN_USED, 1);
     await setMeta(K.session, doc.session);
-    if (doc.ownerId) await setMeta(K.owner, doc.ownerId);
-    else await deleteMeta(K.owner);
+    if (!taken) await setMeta(K.owner, doc.ownerId);
     await setMeta(K.connectedAt, Date.now());
     if (doc.me) await setMeta(K.me, doc.me);
     if (doc.uid) await setMeta(K.uid, doc.uid);
     // A fresh start: the first sync runs at the next inbox poll and has inboxes reload.
-    await Promise.all([deleteMeta(K.error), deleteMeta(K.syncLast), deleteMeta(K.syncError), kvDel(K.syncMark), kvDel(K.flood), kvDel(LOGIN_KEY)]);
+    await Promise.all([deleteMeta(K.error), deleteMeta(K.syncLast), deleteMeta(K.syncError), kvDel(K.syncMark), kvDel(K.flood), kvDel(loginKey(doc.ownerId))]);
     return a;
   });
-  if (!acct) return publicLogin(await readLogin());
+  if (acct === "taken") {
+    // The new session isn't kept: end it, so it doesn't stay listed under Devices in that person's Telegram.
+    await withTimeout(
+      withLoginClient(doc.session, (client) => client.invoke(new Api.auth.LogOut())),
+      20_000,
+      "Ending the refused sign-in",
+    ).catch((e) => console.error("[telegram account] couldn't end a refused sign-in:", errWhere(e)));
+    return publicLogin(await readLogin(doc.ownerId));
+  }
+  if (!acct) return publicLogin(await readLogin(doc.ownerId));
   syncTriedBy[acct] = 0;
   console.log(`[telegram account ${acct}] connected as`, doc.me);
   return { step: "done" };
@@ -1953,19 +2008,19 @@ async function complete(doc: LoginDoc): Promise<TelegramLoginState> {
 /** Saves the next step (or completes the sign-in) and returns what the page shows. */
 async function advance(next: LoginDoc): Promise<TelegramLoginState> {
   if (next.step === "done") return complete(next);
-  if (!(await writeLogin(next))) return publicLogin(await readLogin());
+  if (!(await writeLogin(next))) return publicLogin(await readLogin(next.ownerId));
   return publicLogin(next);
 }
 
 /**
- * Current sign-in step. While a QR code is shown, also checks (at most every few seconds) whether it
- * was scanned. Returns step "done" once signed in.
+ * This app user's current sign-in step. While a QR code is shown, also checks (at most every few seconds)
+ * whether it was scanned. Returns step "done" once signed in.
  */
-export async function loginState(): Promise<TelegramLoginState> {
-  const doc = await readLogin();
-  if (doc?.step !== "qr" || (await kvIncr(LOGIN_CHECK, QR_CHECK_EVERY)) !== 1) return publicLogin(doc);
+export async function loginState(owner: string): Promise<TelegramLoginState> {
+  const doc = await readLogin(owner);
+  if (doc?.step !== "qr" || (await kvIncr(loginCheck(owner), QR_CHECK_EVERY)) !== 1) return publicLogin(doc);
   // One check at a time across instances (they'd share the sign-in key and may switch its data center).
-  const r = await tryWithLease("telegram-login", () => checkQr(doc), 45_000);
+  const r = await tryWithLease(`telegram-login:${owner}`, () => checkQr(doc), 45_000);
   return r.ran ? r.value : publicLogin(doc);
 }
 
@@ -1997,11 +2052,11 @@ async function checkQr(doc: LoginDoc): Promise<TelegramLoginState> {
 }
 
 /** ownerId: the app user signing in; recorded as the account's owner once sign-in succeeds. */
-export async function beginLogin(method: "qr" | "phone", phone?: string, ownerId?: string): Promise<TelegramLoginState> {
+export async function beginLogin(method: "qr" | "phone", phone: string | undefined, ownerId: string): Promise<TelegramLoginState> {
   if (!telegramUserAvailable()) throw new Error("Set TELEGRAM_API_ID and TELEGRAM_API_HASH in Admin → API apps first.");
   if (method === "phone" && !/^\+?[\d\s()-]{6,20}$/.test(phone ?? "")) throw new Error(FRIENDLY.PHONE_NUMBER_INVALID);
   // Ends any earlier attempt: its late results no longer match a stored run.
-  await lockLogin(() => kvDel(LOGIN_KEY));
+  await lockLogin(() => kvDel(loginKey(ownerId)));
   const run = randomUUID();
   const cleanPhone = phone?.replace(/[\s()-]/g, "");
   const doc = await withLoginClient(undefined, async (client): Promise<LoginDoc> => {
@@ -2019,12 +2074,12 @@ export async function beginLogin(method: "qr" | "phone", phone?: string, ownerId
     console.error("[telegram account] sign-in start failed:", errWhere(e));
     throw new Error(friendly(e));
   });
-  await lockLogin(() => kvSet(LOGIN_KEY, doc, LOGIN_TTL));
+  await lockLogin(() => kvSet(loginKey(ownerId), doc, LOGIN_TTL));
   return publicLogin(doc);
 }
 
-export async function submitLogin(kind: "code" | "password", value: string): Promise<TelegramLoginState> {
-  const doc = await readLogin();
+export async function submitLogin(owner: string, kind: "code" | "password", value: string): Promise<TelegramLoginState> {
+  const doc = await readLogin(owner);
   if (!doc || doc.step !== kind) throw new Error("Telegram isn't waiting for that right now.");
   const next = await withLoginClient(doc.session, async (client): Promise<LoginDoc> => {
     try {
@@ -2045,7 +2100,7 @@ export async function submitLogin(kind: "code" | "password", value: string): Pro
   return advance(next);
 }
 
-export async function cancelLogin(): Promise<TelegramLoginState> {
-  await lockLogin(() => kvDel(LOGIN_KEY));
+export async function cancelLogin(owner: string): Promise<TelegramLoginState> {
+  await lockLogin(() => kvDel(loginKey(owner)));
   return { step: "idle" };
 }

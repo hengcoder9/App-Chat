@@ -12,6 +12,7 @@ import { useBlockFileDrop } from "./useBlockFileDrop";
 import MessageText from "./MessageText";
 import { MediaViewerProvider, useMediaItems } from "./MediaViewer";
 import { SideRail } from "./SideRail";
+import { ownerOf, type OwnerMaps } from "@/lib/owner-of";
 
 type Filter = "all" | Platform;
 
@@ -200,6 +201,8 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   const [filter, setFilter] = useState<Filter>("all");
   /** With several Telegram accounts: show only this one's chats (null: all). */
   const [tgAccount, setTgAccount] = useState<string | null>(null);
+  /** Admins, when chats belong to more than one person: show only this person's chats (null: everyone's). */
+  const [member, setMember] = useState<string | null>(null);
   /** Telegram chat folders of each connected account (last answer kept), and the folder picked (null: all chats). */
   const [tgFolders, setTgFolders] = useState<Record<string, TgFolder[]>>({});
   const [tgFolder, setTgFolder] = useState<{ acct: string; id: number } | null>(null);
@@ -608,21 +611,47 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     return null;
   }
 
-  const all = useMemo(() => Object.values(conversations).sort((a, b) => b.lastAt - a.lastAt), [conversations]);
-  const unreadBy = useMemo(() => {
-    const u = { all: 0, telegram: 0, messenger: 0 };
-    for (const c of all) {
-      u.all += c.unread;
-      u[c.platform] += c.unread;
+  /*
+   * Admins see everyone's chats; the member filter narrows them to one person's. Who owns what comes from
+   * /api/status (the owner of each Telegram account and Page), read the same way as on the server (lib/owner-of.ts).
+   * Shown only when chats belong to more than one person, so a single admin's inbox looks as it always did.
+   */
+  const owners = useMemo(() => {
+    const maps: OwnerMaps = { tg: {}, pages: {} };
+    const names = new Map<string, string>();
+    for (const a of status?.telegramUser.accounts ?? []) {
+      if (!a.ownerId) continue;
+      maps.tg[a.id] = a.ownerId;
+      if (a.ownerName) names.set(a.ownerId, a.ownerName);
     }
-    return u;
-  }, [all]);
+    for (const p of status?.messenger.pages ?? []) {
+      if (!p.connectedBy) continue;
+      maps.pages[p.id] = p.connectedBy;
+      if (p.connectedByName) names.set(p.connectedBy, p.connectedByName);
+    }
+    const people = user.role === "admin" && names.size > 1 ? [...names].map(([id, name]) => ({ id, name })) : [];
+    return { maps, people };
+  }, [status, user.role]);
+  const memberOn = member && owners.people.some((p) => p.id === member) ? member : null;
+  const all = useMemo(() => {
+    const sorted = Object.values(conversations).sort((a, b) => b.lastAt - a.lastAt);
+    return memberOn ? sorted.filter((c) => ownerOf(c, owners.maps) === memberOn) : sorted;
+  }, [conversations, memberOn, owners]);
+  /** For the chips inside the list: follows the admin's member filter. */
+  const unreadBy = useMemo(() => countUnread(all), [all]);
+  /** For the side rail, the tab bar and the tab title: every chat this user sees, so a member filter doesn't hide new messages elsewhere. */
+  const unreadTotal = useMemo(() => countUnread(Object.values(conversations)), [conversations]);
   /** Short names of the Telegram accounts, when there is more than one (else empty: nothing to tell apart). */
-  const tgAccounts = useMemo(() => {
+  const tgNames = useMemo(() => {
     const list = status?.telegramUser.accounts ?? [];
-    return list.length > 1 ? list.map((a) => ({ id: a.id, name: (a.name ?? "Account").replace(/\s*\(.*\)$/, "") || "Account" })) : [];
+    return list.length > 1 ? list.map((a) => ({ id: a.id, owner: a.ownerId, name: (a.name ?? "Account").replace(/\s*\(.*\)$/, "") || "Account" })) : [];
   }, [status]);
-  const accountName = (c: Conversation) => (c.platform === "telegram" && c.source === "user" ? tgAccounts.find((a) => a.id === (c.accountId || "main"))?.name : undefined);
+  /** The account chips: those of the person picked in the member filter, when they have more than one. */
+  const tgAccounts = useMemo(() => {
+    const list = memberOn ? tgNames.filter((a) => a.owner === memberOn) : tgNames;
+    return list.length > 1 ? list : [];
+  }, [tgNames, memberOn]);
+  const accountName = (c: Conversation) => (c.platform === "telegram" && c.source === "user" ? tgNames.find((a) => a.id === (c.accountId || "main"))?.name : undefined);
   /**
    * The account whose chat folders are shown: the picked account, or the only connected one. None with
    * several accounts and "All accounts" picked: their folders differ, so there is no one set to show.
@@ -631,9 +660,9 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     if (filter !== "telegram") return null;
     if (tgAccount && tgAccounts.some((a) => a.id === tgAccount)) return tgAccount;
     if (tgAccounts.length > 0) return null;
-    const live = (status?.telegramUser.accounts ?? []).filter((a) => a.connected);
+    const live = (status?.telegramUser.accounts ?? []).filter((a) => a.connected && (!memberOn || a.ownerId === memberOn));
     return live.length === 1 ? live[0].id : null;
-  }, [filter, tgAccount, tgAccounts, status]);
+  }, [filter, tgAccount, tgAccounts, status, memberOn]);
   const folders = useMemo(() => (folderAcct ? (tgFolders[folderAcct] ?? []) : []), [folderAcct, tgFolders]);
   const folder = tgFolder && tgFolder.acct === folderAcct ? (folders.find((f) => f.id === tgFolder.id) ?? null) : null;
   /** Chats of the folder account (only those can be in its folders). */
@@ -663,11 +692,12 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   }, [all, filter, query, tgAccount, tgAccounts, folder, ofFolderAcct, activeId]);
 
   useEffect(() => {
-    document.title = unreadBy.all ? `(${unreadBy.all}) Chating` : "Chating";
-  }, [unreadBy.all]);
+    document.title = unreadTotal.all ? `(${unreadTotal.all}) Chating` : "Chating";
+  }, [unreadTotal.all]);
 
   const active = activeId ? conversations[activeId] : undefined;
-  const noneConnected = status && !status.telegram.configured && !status.telegramUser.connected && !status.messenger.configured;
+  // The bot is the app's: members don't see its chats, so for them it doesn't count as connected.
+  const noneConnected = status && (user.role !== "admin" || !status.telegram.configured) && !status.telegramUser.connected && !status.messenger.configured;
 
   return (
     <div className="flex h-dvh overflow-hidden">
@@ -676,7 +706,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
         active={showSettings ? "settings" : filter}
         isAdmin={user.role === "admin"}
         user={user}
-        unread={unreadBy}
+        unread={unreadTotal}
         onFilter={setFilter}
         onSettings={() => setShowSettings(true)}
         settingsDot={Boolean(noneConnected)}
@@ -711,6 +741,26 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
               </button>
             ))}
           </div>
+          {owners.people.length > 0 && (
+            <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]" role="group" aria-label="Show chats of">
+              {[{ id: null as string | null, name: "Everyone" }, ...owners.people].map((p) => (
+                <button
+                  key={p.id ?? "everyone"}
+                  onClick={() => {
+                    // Accounts and folders differ per person: start on all of this person's chats.
+                    if (p.id !== memberOn) {
+                      setTgAccount(null);
+                      setTgFolder(null);
+                    }
+                    setMember(p.id);
+                  }}
+                  className={`shrink-0 rounded-full border px-3 py-0.5 text-xs font-medium transition ${memberOn === p.id ? "border-ink bg-ink/5 text-ink" : "border-line text-ink/70 hover:bg-paper"}`}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+          )}
           {filter === "telegram" && tgAccounts.length > 0 && (
             <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]">
               {[{ id: null as string | null, name: "All accounts" }, ...tgAccounts].map((a) => (
@@ -750,7 +800,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
 
         {noneConnected && (
           <button onClick={() => setShowSettings(true)} className="mx-3 mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-left text-xs text-amber-900 hover:bg-amber-100">
-            <b>No accounts connected yet.</b> You're seeing sample chats. Open <u>Connections</u> to link Telegram and Messenger.
+            <b>No accounts connected yet.</b> {status.demo ? "You're seeing sample chats. " : ""}Open <u>Settings</u> to connect your Telegram accounts and Facebook Pages.
           </button>
         )}
 
@@ -776,13 +826,19 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
             </li>
           ))}
           {visible.length === 0 && (
-            <li className="px-4 py-16 text-center text-sm text-muted">{query ? "No chats match your search." : folder ? "No chats in this folder." : "No chats yet. Messages will appear here as soon as someone writes to you."}</li>
+            <li className="px-4 py-16 text-center text-sm text-muted">{query
+                ? "No chats match your search."
+                : folder
+                  ? "No chats in this folder."
+                  : noneConnected
+                    ? "No chats yet. Connect a Telegram account or Facebook Page in Settings, and their chats will appear here."
+                    : "No chats yet. Messages will appear here as soon as someone writes to you."}</li>
           )}
         </ul>
 
         {/* Phones: the side rail is hidden, so its links live in a bottom bar. */}
         <nav className="pb-bar flex shrink-0 gap-1 border-t border-line/70 bg-white/85 px-3 pt-2 backdrop-blur-xl backdrop-saturate-150 sm:hidden">
-          <TabLink label="Chats" active onClick={() => setFilter("all")} badge={unreadBy.all}>
+          <TabLink label="Chats" active onClick={() => setFilter("all")} badge={unreadTotal.all}>
             <Icon d={paths.inbox} className="size-6" />
           </TabLink>
           <TabLink label="Dashboard" href="/dashboard">
@@ -1015,4 +1071,14 @@ function ChatView({
     </div>
     </MediaViewerProvider>
   );
+}
+
+/** Unread messages in these chats, in all and per platform. */
+function countUnread(list: Conversation[]) {
+  const u = { all: 0, telegram: 0, messenger: 0 };
+  for (const c of list) {
+    u.all += c.unread;
+    u[c.platform] += c.unread;
+  }
+  return u;
 }

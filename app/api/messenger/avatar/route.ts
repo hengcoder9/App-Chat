@@ -1,5 +1,6 @@
 import { requireUser } from "@/lib/auth";
 import { messengerAvatar, validFbId } from "@/lib/fb-avatars";
+import { canSee } from "@/lib/ownership";
 import { listPages, profilePicture } from "@/lib/platforms/messenger";
 import { getConversation } from "@/lib/store";
 
@@ -8,7 +9,7 @@ export const maxDuration = 30;
 
 const NONE = { "cache-control": "private, max-age=600" };
 
-/** A Messenger contact's photo (signed-in users only). ?page=<Page id>&id=<person's page-scoped id>. */
+/** A Messenger contact's photo (for those who can see the chat). ?page=<Page id>&id=<person's page-scoped id>. */
 export async function GET(req: Request) {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
@@ -20,6 +21,7 @@ export async function GET(req: Request) {
   // can't make us query Facebook, or mark a real contact's photo as missing.
   const [pages, conv] = await Promise.all([listPages(), getConversation(`messenger:${id}`)]);
   if (!pages.some((p) => p.id === page) || conv?.accountId !== page) return new Response(null, { status: 404, headers: NONE });
+  if (!conv || !(await canSee(auth, conv))) return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
   const res = await messengerAvatar(req, id, () => profilePicture(id, page));
   if (res === "none") return new Response(null, { status: 404, headers: NONE });
   if (res === "retry") return new Response(null, { status: 503, headers: { "cache-control": "no-store", "retry-after": "120" } });

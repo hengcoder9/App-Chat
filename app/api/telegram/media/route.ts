@@ -1,5 +1,6 @@
 import { requireUser } from "@/lib/auth";
 import { serveStored } from "@/lib/files";
+import { ownsTelegramAccount } from "@/lib/ownership";
 import { telegramMedia } from "@/lib/tg-media";
 import { parseAccount } from "@/lib/tg-accounts";
 
@@ -7,7 +8,7 @@ import { parseAccount } from "@/lib/tg-accounts";
 // up to ~150 s for Telegram (see downloadMessageMedia) plus the upload to storage.
 export const maxDuration = 300;
 
-/** A photo, video, voice message or file from your Telegram account (only for signed-in users of this app). */
+/** A photo, video, voice message or file from a Telegram account (only for its owner and admins). */
 export async function GET(req: Request) {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
@@ -16,6 +17,7 @@ export async function GET(req: Request) {
   const id = Number(url.searchParams.get("id"));
   const acct = parseAccount(url.searchParams.get("acct"));
   if (!acct || !/^-?\d{1,20}$/.test(peer) || !Number.isSafeInteger(id) || id <= 0) return new Response("Bad request", { status: 400 });
+  if (!(await ownsTelegramAccount(auth, acct))) return new Response("Not found", { status: 404 });
   const m = await telegramMedia(acct, peer, id);
   if (m === "too-large") return new Response("This file is over 50 MB. Open it in Telegram.", { status: 413 });
   if (m === "missing") return new Response("Not found", { status: 404 });

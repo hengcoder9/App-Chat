@@ -7,8 +7,12 @@ import { MessengerIcon, TelegramIcon } from "./icons";
 const input = "w-full rounded-lg border border-line px-3 py-2 text-sm outline-none focus:border-telegram focus:ring-4 focus:ring-telegram/10";
 const code = "[&_code]:rounded [&_code]:bg-paper [&_code]:px-1 [&_code]:text-[12px]";
 
-/** "Connected by Dara · 16 Dec": who connected an account and when, as far as it was recorded. */
-function ConnectedBy({ name, at }: { name?: string; at?: number }) {
+/**
+ * "Connected by Dara · 16 Dec": who connected an account and when, as far as it was recorded.
+ * The name only for someone else's (an admin sees everyone's): on your own it tells you nothing.
+ */
+function ConnectedBy({ name: owner, at, mine }: { name?: string; at?: number; mine: boolean }) {
+  const name = mine ? undefined : owner;
   if (!name && !at) return null;
   const date = at ? new Date(at) : null;
   const when = date?.toLocaleDateString(undefined, { day: "numeric", month: "short", ...(date.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}) });
@@ -26,7 +30,11 @@ function Badge({ ok, text }: { ok: boolean; text: string }) {
 
 /* ---------------- Telegram: your own account ---------------- */
 
-export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["telegramUser"]; isAdmin: boolean; onChanged: () => void }) {
+/**
+ * Everyone connects their own accounts; members only see theirs (the server sends just those). The person
+ * who connected an account, or an admin, may sign it out.
+ */
+export function TelegramAccountCard({ s, isAdmin, userId, onChanged }: { s?: AppStatus["telegramUser"]; isAdmin: boolean; userId: string; onChanged: () => void }) {
   const [login, setLogin] = useState<TelegramLoginState>(s?.login ?? { step: "idle" });
   const [tab, setTab] = useState<"qr" | "phone">("qr");
   const [phone, setPhone] = useState("");
@@ -148,9 +156,9 @@ export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["
                 <div className={`text-xs ${a.connected && !a.syncError ? "text-muted" : "text-amber-700"}`}>
                   {a.connected ? a.syncError ?? "Connected · replies are sent as this account" : a.error ?? "Signed out. Sign in again with the same account to restore it."}
                 </div>
-                <ConnectedBy name={a.ownerName} at={a.connectedAt} />
+                <ConnectedBy name={a.ownerName} at={a.connectedAt} mine={a.ownerId === userId} />
               </div>
-              {isAdmin && (
+              {(isAdmin || a.ownerId === userId) && (
                 <button
                   onClick={() => void signOutTelegram(a)}
                   disabled={busyId !== null}
@@ -167,8 +175,8 @@ export function TelegramAccountCard({ s, isAdmin, onChanged }: { s?: AppStatus["
       {s?.error && !accounts.length && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{s.error}</p>}
       {error && !showForm && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</p>}
 
-      {!isAdmin ? (
-        !live.length && <p className="mt-3 text-sm text-muted">Ask an admin to connect a Telegram account.</p>
+      {!s?.available && !isAdmin ? (
+        <p className="mt-3 text-sm text-muted">Telegram sign-in isn&apos;t set up yet. Ask an admin to add the Telegram API keys in Admin → API apps.</p>
       ) : !s?.available ? (
         <ol className={`mt-3 list-decimal space-y-1.5 pl-5 text-sm text-ink/80 ${code}`}>
           <li>Go to <b>my.telegram.org</b>, sign in, and open <b>API development tools</b>.</li>
@@ -313,7 +321,31 @@ function Step({ n, done, title, children }: { n: number; done: boolean; title: s
   );
 }
 
-export function FacebookCard({ s, isAdmin, flash, webhook, onChanged }: { s?: AppStatus["messenger"]; isAdmin: boolean; flash?: string | null; webhook: string; onChanged: () => void }) {
+function ContinueWithFacebook({ again }: { again: boolean }) {
+  return (
+    <a href="/api/messenger/connect" className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-[#1877f2] py-2 text-sm font-semibold text-white hover:bg-[#166fe0]">
+      <svg viewBox="0 0 24 24" className="size-4" fill="currentColor" aria-hidden><path d="M24 12a12 12 0 1 0-13.9 11.9v-8.4h-3V12h3V9.4c0-3 1.8-4.7 4.5-4.7 1.3 0 2.7.2 2.7.2v3h-1.5c-1.5 0-2 .9-2 1.9V12h3.4l-.5 3.5h-2.9v8.4A12 12 0 0 0 24 12Z" /></svg>
+      {again ? "Add or update Pages" : "Continue with Facebook"}
+    </a>
+  );
+}
+
+/** As with Telegram: everyone connects their own Pages; the owner or an admin manages each. The setup checklist is for admins. */
+export function FacebookCard({
+  s,
+  isAdmin,
+  userId,
+  flash,
+  webhook,
+  onChanged,
+}: {
+  s?: AppStatus["messenger"];
+  isAdmin: boolean;
+  userId: string;
+  flash?: string | null;
+  webhook: string;
+  onChanged: () => void;
+}) {
   const ok = flash?.startsWith("ok:");
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState<string | null>(null);
@@ -371,7 +403,7 @@ export function FacebookCard({ s, isAdmin, flash, webhook, onChanged }: { s?: Ap
 
       {flash && (
         <p className={`mt-3 rounded-lg px-3 py-2 text-xs ${ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
-          {ok ? `Connected: ${flash.slice(3)}. Recent conversations are being imported.` : flash}
+          {ok ? flash.slice(3) : flash}
         </p>
       )}
       {s?.error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{s.error}</p>}
@@ -394,9 +426,9 @@ export function FacebookCard({ s, isAdmin, flash, webhook, onChanged }: { s?: Ap
                   <div className={`text-xs ${problem ? "text-rose-600" : "text-muted"}`}>
                     {problem ?? (p.subscribed ? `Receiving messages${p.checkedAt ? ` · checked ${ago(p.checkedAt)}` : ""}` : "Not checked yet")}
                   </div>
-                  <ConnectedBy name={p.connectedByName} at={p.connectedAt} />
+                  <ConnectedBy name={p.connectedByName} at={p.connectedAt} mine={p.connectedBy === userId} />
                 </div>
-                {isAdmin && (
+                {(isAdmin || p.connectedBy === userId) && (
                   <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
                     {p.tokenError ? (
                       <a href="/api/messenger/connect" className="text-xs font-medium text-messenger hover:underline">Reconnect</a>
@@ -415,15 +447,14 @@ export function FacebookCard({ s, isAdmin, flash, webhook, onChanged }: { s?: Ap
       )}
 
       {!isAdmin ? (
-        !s?.connected && <p className="mt-3 text-sm text-muted">Ask an admin to connect your Facebook Pages.</p>
+        s?.oauthAvailable ? (
+          <ContinueWithFacebook again={pages.length > 0} />
+        ) : (
+          <p className="mt-3 text-sm text-muted">Facebook Login isn&apos;t set up yet. Ask an admin to add the Meta app keys in Admin → API apps.</p>
+        )
       ) : (
         <>
-          {s?.oauthAvailable && (
-            <a href="/api/messenger/connect" className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-[#1877f2] py-2 text-sm font-semibold text-white hover:bg-[#166fe0]">
-              <svg viewBox="0 0 24 24" className="size-4" fill="currentColor" aria-hidden><path d="M24 12a12 12 0 1 0-13.9 11.9v-8.4h-3V12h3V9.4c0-3 1.8-4.7 4.5-4.7 1.3 0 2.7.2 2.7.2v3h-1.5c-1.5 0-2 .9-2 1.9V12h3.4l-.5 3.5h-2.9v8.4A12 12 0 0 0 24 12Z" /></svg>
-              {pages.length ? "Add or update Pages" : "Continue with Facebook"}
-            </a>
-          )}
+          {s?.oauthAvailable && <ContinueWithFacebook again={pages.length > 0} />}
 
           <div className="mt-3 rounded-xl bg-paper/60 p-3">
             <button onClick={() => setShowSteps((v) => !v)} className="flex w-full items-center justify-between text-left text-sm font-semibold">

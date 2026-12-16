@@ -58,12 +58,13 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
         <div className="space-y-4 p-5 pb-[calc(env(safe-area-inset-bottom,0px)+6rem)] sm:pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)]">
           <AccountCard
             user={user}
-            telegramConnected={Boolean(status?.telegramUser.accounts?.some((a) => a.connected && (!a.ownerId || a.ownerId === user.id)))}
+            telegramConnected={Boolean(status?.telegramUser.accounts?.some((a) => a.connected && (a.ownerId === user.id || (!a.ownerId && user.role === "admin"))))}
             onUserChange={onUserChange}
           />
-          <TelegramAccountCard s={status?.telegramUser} isAdmin={user.role === "admin"} onChanged={onRefresh} />
-          <FacebookCard s={status?.messenger} isAdmin={user.role === "admin"} flash={flash} webhook={`${origin}/api/webhooks/messenger`} onChanged={onRefresh} />
-          <PlatformCard
+          <TelegramAccountCard s={status?.telegramUser} isAdmin={user.role === "admin"} userId={user.id} onChanged={onRefresh} />
+          <FacebookCard s={status?.messenger} isAdmin={user.role === "admin"} userId={user.id} flash={flash} webhook={`${origin}/api/webhooks/messenger`} onChanged={onRefresh} />
+          {/* The bot is the app's, set up by an admin; only admins see its chats. */}
+          {user.role === "admin" && <PlatformCard
             platform="telegram"
             title="Telegram bot (optional)"
             s={status?.telegram}
@@ -74,18 +75,24 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
               <>Message your bot (or add it to a group). Chats show up here instantly.</>,
             ]}
             webhook={`${origin}/api/webhooks/telegram`}
-          />
+          />}
 
           <KhmerFontPicker />
 
           {status?.demo && (
             <section className="rounded-2xl border border-line p-4">
               <h3 className="font-semibold">Sample chats</h3>
-              <p className="mt-1 text-sm text-muted">Sample chats reply automatically, so you can try the inbox before connecting anything. Turn off with <code>DEMO_MODE=false</code>.</p>
+              <p className="mt-1 text-sm text-muted">
+                Sample chats reply automatically, so you can try the inbox before connecting anything.
+                {user.role === "admin" && <> Turn off with <code>DEMO_MODE=false</code>.</>}
+              </p>
               <div className="mt-3 flex flex-wrap gap-2">
                 <button disabled={!!busy} onClick={() => simulate("messenger")} className="rounded-lg bg-messenger px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">Simulate Messenger message</button>
                 <button disabled={!!busy} onClick={() => simulate("telegram")} className="rounded-lg bg-telegram px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">Simulate Telegram message</button>
-                <button disabled={!!busy} onClick={clearSamples} className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50">Remove sample chats</button>
+                {/* Removing them removes them for everyone. */}
+                {user.role === "admin" && (
+                  <button disabled={!!busy} onClick={clearSamples} className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50">Remove sample chats</button>
+                )}
               </div>
               {sampleError && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{sampleError}</p>}
             </section>
@@ -177,7 +184,7 @@ function AccountCard({ user, telegramConnected, onUserChange }: { user: SessionU
       {mode === "profile" && (
         <ProfileForm
           user={user}
-          canUseTelegram={user.role === "admin" && telegramConnected}
+          canUseTelegram={telegramConnected}
           onCancel={() => setMode("view")}
           onSaved={(u) => {
             onUserChange(u);

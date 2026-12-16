@@ -1,7 +1,9 @@
 import { after } from "next/server";
 import { requireUser } from "@/lib/auth";
 import { canWaitForUpdates, updatesSince, waitForUpdates } from "@/lib/events";
+import { visibleTo } from "@/lib/ownership";
 import { syncTelegram, touchTelegramLive } from "@/lib/platforms/telegram-user";
+import type { Conversation, InboxEvent } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 // The answer is immediate (or, with wait=1 on one machine, within ~25 s); the Telegram sync run in
@@ -14,6 +16,7 @@ const WAIT_MS = 25_000;
 /**
  * What changed since `since` (an event number from the previous answer), for open inboxes,
  * which ask every few seconds. `since` missing or -1: just returns the current cursor.
+ * Only changes to chats this user can see are included (lib/ownership.ts); "reset" goes to everyone.
  * `visible=1`: the page is in front, so this poll may also fetch new Telegram messages.
  * `wait=1` (only where GET /api/status says updates: "wait"; ignored on Vercel): when nothing is new yet,
  * the answer waits for the next change, up to WAIT_MS, so the inbox can ask again right away.
@@ -41,6 +44,21 @@ export async function GET(req: Request) {
     const u = await updatesSince(Number.MAX_SAFE_INTEGER);
     return Response.json({ cursor: u.cursor, reset: false, events: [] }, { headers: { "cache-control": "no-store" } });
   }
-  const u = q.get("wait") === "1" && longLived ? await waitForUpdates(since, WAIT_MS, req.signal) : await updatesSince(since);
-  return Response.json(u, { headers: { "cache-control": "no-store" } });
+  const wait = q.get("wait") === "1" && longLived;
+  const deadline = Date.now() + WAIT_MS;
+  let cursor = since;
+  for (;;) {
+    const u = wait ? await waitForUpdates(cursor, Math.max(0, deadline - Date.now()), req.signal) : await updatesSince(cursor);
+    const visible = await visibleTo(auth, u.events.flatMap((e) => (e.type === "reset" ? [] : [e.conversation])));
+    const events = u.events.filter((e) => shown(e, visible));
+    // Only other people's changes came in: a held answer keeps waiting (from the new cursor) until it's time.
+    if (!wait || u.reset || events.length || u.cursor === cursor || Date.now() >= deadline || req.signal.aborted) {
+      return Response.json({ ...u, events }, { headers: { "cache-control": "no-store" } });
+    }
+    cursor = u.cursor;
+  }
+}
+
+function shown(e: InboxEvent, visible: (c: Conversation) => boolean): boolean {
+  return e.type === "reset" || visible(e.conversation);
 }

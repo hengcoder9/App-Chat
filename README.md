@@ -47,7 +47,9 @@ The first account is the **admin**. Admins see a shield icon in the left bar tha
 - **Users:** add people with a temporary password, switch them between **Admin** and **Member**, reset passwords (this signs them out everywhere) or delete them.
   You can't delete or demote yourself, and there is always at least one admin.
 
-Members can read and reply in the shared inbox. Only admins can connect or disconnect Telegram and Facebook accounts.
+Everyone connects their own Telegram accounts and Facebook Pages (Settings) and sees only those chats, plus sample chats. A new member starts with an empty inbox.
+Admins see every chat, including the Telegram bot's (the bot is set up for the whole app), and can filter the inbox and dashboard by person.
+An account or Page belongs to whoever connected it; only they or an admin can sign it out. Accounts and Pages connected before this was recorded belong to the first admin.
 
 ## Connect your Telegram account (QR code or phone number)
 

@@ -1,4 +1,5 @@
 import { avatarUrlOf, createUser, migrateRoles, requireAdmin, roleOf, validatePassword } from "@/lib/auth";
+import { ownerMaps } from "@/lib/ownership";
 import { findUserByEmail, listUsers } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -11,7 +12,22 @@ export async function GET() {
     await migrateRoles();
     users = await listUsers();
   }
-  return Response.json(users.map((u) => ({ id: u.id, email: u.email, name: u.name, role: roleOf(u), avatarUrl: avatarUrlOf(u), createdAt: u.createdAt, you: u.id === auth.id })));
+  // How many Telegram accounts and Facebook Pages each person connected (they see only those chats).
+  const maps = await ownerMaps();
+  const count = (m: Record<string, string>, id: string) => Object.values(m).filter((o) => o === id).length;
+  return Response.json(
+    users.map((u) => ({
+      id: u.id,
+      email: u.email,
+      name: u.name,
+      role: roleOf(u),
+      avatarUrl: avatarUrlOf(u),
+      createdAt: u.createdAt,
+      you: u.id === auth.id,
+      telegramAccounts: count(maps.tg, u.id),
+      pages: count(maps.pages, u.id),
+    })),
+  );
 }
 
 export async function POST(req: Request) {

@@ -1,4 +1,4 @@
-import { requireAdmin } from "@/lib/auth";
+import { requireUser } from "@/lib/auth";
 import { connectedAccounts, TelegramBusyError, telegramOwner, telegramProfile } from "@/lib/platforms/telegram-user";
 
 export const dynamic = "force-dynamic";
@@ -7,20 +7,17 @@ export const maxDuration = 120;
 
 /**
  * Reads name, bio and photo from the connected Telegram account, so the profile form can be
- * filled from it. Nothing is saved here. Only for the admin who connected the account
- * (or any admin, for connections made before that was recorded).
+ * filled from it. Nothing is saved here. Only from an account this user connected (admins: also one
+ * connected before owners were recorded).
  */
 export async function GET() {
-  const auth = await requireAdmin();
+  const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  // The first connected account this admin connected (or one connected before owners were recorded).
+  // The first connected account this user connected (or, for admins, one connected before owners were recorded).
   const accts = await connectedAccounts();
   const owners = await Promise.all(accts.map((a) => telegramOwner(a)));
-  const acct = accts.find((_, i) => owners[i] === auth.id) ?? accts.find((_, i) => !owners[i]);
-  if (!acct) {
-    if (accts.length) return Response.json({ error: "The connected Telegram accounts belong to other admins." }, { status: 403 });
-    return Response.json({ error: "Connect your Telegram account first (Settings → Telegram account)." }, { status: 409 });
-  }
+  const acct = accts.find((_, i) => owners[i] === auth.id) ?? (auth.role === "admin" ? accts.find((_, i) => !owners[i]) : undefined);
+  if (!acct) return Response.json({ error: "Connect your Telegram account first (Settings → Telegram account)." }, { status: 409 });
   try {
     const p = await telegramProfile(acct);
     if (!p) return Response.json({ error: "Connect your Telegram account first (Settings → Telegram account)." }, { status: 409 });

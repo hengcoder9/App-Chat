@@ -103,7 +103,18 @@ export function useResource<T>(load: () => Promise<T>, enabled = true): Resource
 
 /* ---------------- Shared shapes ---------------- */
 
-export interface AdminUser { id: string; email: string; name: string; role: "admin" | "member"; avatarUrl?: string; createdAt: number; you: boolean }
+export interface AdminUser {
+  id: string;
+  email: string;
+  name: string;
+  role: "admin" | "member";
+  avatarUrl?: string;
+  createdAt: number;
+  you: boolean;
+  /** How many Telegram accounts and Facebook Pages they connected (they own those chats). */
+  telegramAccounts?: number;
+  pages?: number;
+}
 
 export interface DataInfo {
   chats: number;

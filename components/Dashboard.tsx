@@ -49,6 +49,8 @@ export default function Dashboard() {
   const [days, setDays] = useState<Period>(30);
   const [platform, setPlatform] = useState<PlatformFilter>("all");
   const [samples, setSamples] = useState(true);
+  /** Admins, when chats belong to more than one person: only this person's chats ("" = everyone's). */
+  const [owner, setOwner] = useState("");
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
   useBlockFileDrop();
@@ -63,18 +65,23 @@ export default function Dashboard() {
       if (!quiet) setLoading(true);
       try {
         const q = new URLSearchParams({ days: String(days), platform, samples: samples ? "1" : "0", tz: String(new Date().getTimezoneOffset()) });
+        if (owner) q.set("owner", owner);
         const r = await fetch(`/api/stats?${q}`);
         if (r.status === 401) return void (window.location.href = "/login");
         if (!r.ok) return;
         const s = (await r.json()) as Stats;
-        if (id === reqRef.current) setStats(s);
+        if (id === reqRef.current) {
+          setStats(s);
+          // The person picked no longer owns anything (or was removed): back to everyone, which reloads.
+          if (owner && !s.owners?.some((o) => o.id === owner)) setOwner("");
+        }
       } catch {
         // Keep showing the last numbers; the next refresh tries again.
       } finally {
         if (id === reqRef.current) setLoading(false);
       }
     },
-    [days, platform, samples],
+    [days, platform, samples, owner],
   );
 
   useEffect(() => void load(), [load]);
@@ -221,6 +228,12 @@ export default function Dashboard() {
           {/* One filter row scopes everything below. */}
           <Segmented label="Period" value={days} onChange={(v) => setDays(v as Period)} options={[[7, "7 days"], [30, "30 days"], [90, "90 days"]]} />
           <Segmented label="Platform" value={platform} onChange={(v) => setPlatform(v as PlatformFilter)} options={[["all", "All"], ["messenger", "Messenger"], ["telegram", "Telegram"]]} />
+          {/* The server lists the people only for admins, and only when chats belong to more than one. */}
+          {stats?.owners && (
+            <div className="max-w-full overflow-x-auto [scrollbar-width:none]">
+              <Segmented label="Member" value={owner} onChange={setOwner} options={[["", "Everyone"], ...stats.owners.map((o): [string, string] => [o.id, o.name])]} />
+            </div>
+          )}
           {stats?.hasSamples && (
             <label className="flex items-center gap-1.5 text-xs text-muted">
               <input type="checkbox" checked={samples} onChange={(e) => setSamples(e.target.checked)} className="accent-ink" />
@@ -260,7 +273,7 @@ function Segmented<T extends string | number>({ label, value, options, onChange 
   return (
     <div role="radiogroup" aria-label={label} className="flex rounded-lg bg-paper p-0.5 text-xs">
       {options.map(([v, text]) => (
-        <button key={String(v)} role="radio" aria-checked={value === v} onClick={() => onChange(v)} className={`rounded-md px-2.5 py-1.5 font-medium transition ${value === v ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink"}`}>
+        <button key={String(v)} role="radio" aria-checked={value === v} onClick={() => onChange(v)} className={`shrink-0 rounded-md px-2.5 py-1.5 font-medium whitespace-nowrap transition ${value === v ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink"}`}>
           {text}
         </button>
       ))}

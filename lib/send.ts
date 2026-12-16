@@ -27,17 +27,17 @@ export async function sendToConversation(
   conversationId: string,
   text: string,
   file?: OutgoingFile,
-  opts: { clientId?: string } = {},
+  opts: { clientId?: string; by?: string } = {},
 ): Promise<{ message: Message; conversation: Conversation }> {
   const conv = await getConversation(conversationId);
   if (!conv) throw new Error("Conversation not found");
-  const { clientId } = opts;
+  const { clientId, by } = opts;
 
   // Messenger has no captions: the file and the text are two messages there, so they are two here too
   // (each gets its own id and echo, and a failed text doesn't mark the delivered file as failed).
   if (file && text && conv.platform === "messenger" && !conv.demo) {
-    await sendToConversation(conversationId, "", file, { clientId: clientId && `${clientId}:file` });
-    return sendToConversation(conversationId, text, undefined, { clientId });
+    await sendToConversation(conversationId, "", file, { clientId: clientId && `${clientId}:file`, by });
+    return sendToConversation(conversationId, text, undefined, { clientId, by });
   }
 
   const claim = clientId ? `send:${conversationId}:${clientId}` : undefined;
@@ -52,7 +52,7 @@ export async function sendToConversation(
   let shown: Conversation | undefined;
   try {
     // Keep a copy, so the chat can show what was sent (and play / open it).
-    const attachments = file ? [await saveUpload(file)] : undefined;
+    const attachments = file ? [await saveUpload(file, { conversationId, by })] : undefined;
     message = {
       id: randomUUID(),
       conversationId,

@@ -3,7 +3,8 @@ import { after } from "next/server";
 import { publish } from "../events";
 import { ingest } from "../ingest";
 import { seal, unseal } from "../secure";
-import { deleteConversation, getConversation, getMeta, isTransientError, listConversations, setMeta } from "../store";
+import { withLease } from "../lock";
+import { deleteConversation, getConversation, getMeta, isTransientError, listConversations, listUsers, setMeta } from "../store";
 import type { Attachment, FacebookPage, FacebookPageInfo, MessengerSetup, PlatformStatus } from "../types";
 import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg } from "../config";
@@ -37,18 +38,34 @@ export async function listPages(): Promise<FacebookPage[]> {
   }
 }
 
-async function savePages(pages: FacebookPage[]) {
-  await setMeta(PAGES_KEY, JSON.stringify(pages));
+/**
+ * Reads the Pages, changes them and saves them as one step across instances (a short lock), so two
+ * changes at the same moment (a login, a check, the owners backfill) can't undo each other.
+ * `change` returns the new list, or null to leave it as it is.
+ */
+async function editPages<T>(change: (pages: FacebookPage[]) => { pages: FacebookPage[] | null; result: T }): Promise<T> {
+  return withLease(
+    "messenger-pages",
+    async () => {
+      const { pages, result } = change(await listPages());
+      if (pages) {
+        await setMeta(PAGES_KEY, JSON.stringify(pages));
+        g.__fbStatus = undefined;
+      }
+      return result;
+    },
+    { ttlMs: 15_000, waitMs: 10_000, owner: crypto.randomUUID() },
+  );
 }
 
 /** Changes one Page's record, read fresh so a change to another Page made meanwhile isn't undone. */
 async function updatePage(pageId: string, patch: Partial<FacebookPage>) {
-  const pages = await listPages();
-  const i = pages.findIndex((p) => p.id === pageId);
-  if (i < 0) return;
-  pages[i] = { ...pages[i], ...patch };
-  await savePages(pages);
-  g.__fbStatus = undefined;
+  await editPages((pages) => {
+    const i = pages.findIndex((p) => p.id === pageId);
+    if (i < 0) return { pages: null, result: undefined };
+    pages[i] = { ...pages[i], ...patch };
+    return { pages, result: undefined };
+  });
 }
 
 /** Token for a Page: a Page connected with Facebook Login, else MESSENGER_PAGE_ACCESS_TOKEN. */
@@ -158,8 +175,16 @@ export function facebookLoginUrl(redirectUri: string, state: string) {
  * Exchanges the OAuth code, stores every Page the person picked, and subscribes them to webhooks.
  * Their recent chats are imported after the response (after()), so call it while handling a request.
  */
-/** `userId`: the app user connecting the Pages, shown on them in Settings. */
-export async function completeFacebookLogin(code: string, redirectUri: string, userId?: string): Promise<FacebookPage[]> {
+/**
+ * `user`: the app user connecting the Pages; they own the Pages added (see lib/ownership.ts).
+ * A Page someone else already connected stays theirs: a member's login leaves it as it is (`kept`);
+ * an admin's renews its access but keeps its owner.
+ */
+export async function completeFacebookLogin(
+  code: string,
+  redirectUri: string,
+  user: { id: string; admin: boolean },
+): Promise<{ added: FacebookPage[]; kept: FacebookPage[] }> {
   const short = await gget<{ access_token: string }>("oauth/access_token", {
     client_id: appId(),
     client_secret: appSecret(),
@@ -180,21 +205,59 @@ export async function completeFacebookLogin(code: string, redirectUri: string, u
   });
   if (!accounts.data.length) throw new Error("No Facebook Pages were shared. Pick at least one Page in the Facebook dialog.");
 
-  const pages = (await listPages()).filter((p) => !accounts.data.some((a) => a.id === p.id));
-  const added: FacebookPage[] = [];
+  // An owner whose user was deleted counts as none: the person connecting the Page now becomes its owner.
+  const userIds = new Set((await listUsers()).map((u) => u.id));
+  const ownedByOther = (p: FacebookPage | undefined): p is FacebookPage => Boolean(p?.connectedBy && p.connectedBy !== user.id && userIds.has(p.connectedBy));
+  const stored = await listPages();
+  const fresh: FacebookPage[] = [];
   for (const a of accounts.data) {
+    const old = stored.find((p) => p.id === a.id);
+    if (ownedByOther(old) && !user.admin) continue;
     const sub = await subscribe(a.id, a.access_token);
     if (!sub.subscribed) console.error(`[messenger] subscribe ${a.name} failed:`, sub.subscribeError ?? sub.tokenError);
-    const page: FacebookPage = { id: a.id, name: a.name, picture: a.picture?.data?.url, token: seal(a.access_token), connectedAt: Date.now(), connectedBy: userId, checkedAt: Date.now(), ...sub };
-    pages.push(page);
-    added.push(page);
+    fresh.push({ id: a.id, name: a.name, picture: a.picture?.data?.url, token: seal(a.access_token), connectedBy: user.id, connectedAt: Date.now(), checkedAt: Date.now(), ...sub });
   }
-  await savePages(pages);
-  g.__fbStatus = undefined;
+  // Saved against the Pages as they are now (the calls above take a while), with each owner checked again.
+  const { added, kept } = await editPages((now) => {
+    const added: FacebookPage[] = [];
+    const kept: FacebookPage[] = [];
+    const pages = now.filter((p) => !accounts.data.some((a) => a.id === p.id));
+    for (const a of accounts.data) {
+      const old = now.find((p) => p.id === a.id);
+      const page = fresh.find((p) => p.id === a.id);
+      if (ownedByOther(old) && (!user.admin || !page)) {
+        pages.push(old);
+        kept.push(old);
+        continue;
+      }
+      if (!page) {
+        if (old) pages.push(old);
+        continue;
+      }
+      // An admin renews someone else's Page but it stays theirs.
+      const done = ownedByOther(old) ? { ...page, connectedBy: old.connectedBy, connectedAt: old.connectedAt } : page;
+      pages.push(done);
+      added.push(done);
+    }
+    return { pages, result: { added, kept } };
+  });
   after(async () => {
     for (const p of added) await importConversations(p.id).catch((e) => console.error(`[messenger] import ${p.name} failed:`, (e as Error).message));
   });
-  return added;
+  return { added, kept };
+}
+
+/** Gives Pages stored without an owner (connected before owners were recorded) to `ownerId`. Never changes an owner. */
+export async function backfillPageOwners(ownerId: string): Promise<number> {
+  return editPages((pages) => {
+    let n = 0;
+    for (const p of pages) {
+      if (p.connectedBy) continue;
+      p.connectedBy = ownerId;
+      n++;
+    }
+    return { pages: n ? pages : null, result: n };
+  });
 }
 
 export async function disconnectPage(pageId: string) {
@@ -202,7 +265,7 @@ export async function disconnectPage(pageId: string) {
   if (!page) return;
   const token = unseal(page.token);
   if (token) await gpost(`${pageId}/subscribed_apps`, token, {}, "DELETE").catch(() => {});
-  await savePages((await listPages()).filter((p) => p.id !== pageId));
+  await editPages((pages) => ({ pages: pages.filter((p) => p.id !== pageId), result: undefined }));
   for (const c of await listConversations()) if (c.platform === "messenger" && c.accountId === pageId) await deleteConversation(c.id);
   g.__fbStatus = undefined;
   await publish({ type: "reset" });
@@ -473,10 +536,16 @@ export function resetMessengerStatus() {
   g.__fbStatus = undefined;
 }
 
-/** admin: include the verify token (to paste into the Meta app). */
-export async function messengerStatus(admin = false): Promise<PlatformStatus & { oauthAvailable: boolean; pages: FacebookPageInfo[]; setup: MessengerSetup }> {
+/**
+ * admin: include the verify token (to paste into the Meta app).
+ * include: only these Pages (a member sees just their own; a MESSENGER_PAGE_ACCESS_TOKEN Page is the app's, not theirs).
+ */
+export async function messengerStatus(
+  admin = false,
+  include?: (p: FacebookPage) => boolean,
+): Promise<PlatformStatus & { oauthAvailable: boolean; pages: FacebookPageInfo[]; setup: MessengerSetup }> {
   const [stored, verifiedAt, lastEventAt] = await Promise.all([listPages(), getMeta(VERIFIED_KEY), getMeta(EVENT_KEY)]);
-  const pages = stored.map(pageInfo);
+  const pages = (include ? stored.filter(include) : stored).map(pageInfo);
   const token = verifyToken();
   const setup: MessengerSetup = {
     app: oauthAvailable(),
@@ -497,7 +566,7 @@ export async function messengerStatus(admin = false): Promise<PlatformStatus & {
       ...extra,
     };
   }
-  if (!envToken()) return { configured: false, connected: false, ...extra };
+  if (!envToken() || include) return { configured: false, connected: false, ...extra };
   if (signatureRequired() && !appSecret()) {
     return { configured: true, connected: false, mode: "Page token", error: "Add the App secret (Admin → API apps) to receive messages: without it the webhook can't be checked.", ...extra };
   }

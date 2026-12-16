@@ -8,6 +8,7 @@ import { telegramStatus } from "@/lib/platforms/telegram";
 import { telegramUserStatus } from "@/lib/platforms/telegram-user";
 import type { AppStatus } from "@/lib/types";
 import { cfg } from "@/lib/config";
+import { ownerMaps } from "@/lib/ownership";
 import { listUsers } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -15,7 +16,16 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const auth = await requireUser();
   if (auth instanceof Response) return auth;
-  const [telegram, telegramUser, messenger, users] = await Promise.all([telegramStatus(), telegramUserStatus(), messengerStatus(auth.role === "admin"), listUsers()]);
+  const admin = auth.role === "admin";
+  // Members get only their own Telegram accounts and Pages; the bot and setup fields are the app's and stay.
+  // ownerMaps first: it gives owners to accounts and Pages connected before owners were recorded.
+  const maps = await ownerMaps();
+  const [telegram, telegramUser, messenger, users] = await Promise.all([
+    telegramStatus(),
+    telegramUserStatus(auth.id, admin ? undefined : (a) => maps.tg[a.id] === auth.id),
+    messengerStatus(admin, admin ? undefined : (p) => maps.pages[p.id] === auth.id),
+    listUsers(),
+  ]);
   // Who connected each Telegram account and Facebook Page, by name (Settings shows it next to them).
   const nameOf = (id?: string) => (id ? users.find((u) => u.id === id)?.name : undefined);
   telegramUser.accounts = telegramUser.accounts.map((a) => ({ ...a, ownerName: nameOf(a.ownerId) }));

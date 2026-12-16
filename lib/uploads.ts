@@ -5,7 +5,8 @@ import type { Attachment } from "./types";
 
 /*
  * Files you send from the inbox are kept (data/uploads/ or Blob storage, see lib/files.ts), so the chat
- * can show them (they're also sent to the platform). Served by /api/files/<id> to signed-in users only.
+ * can show them (they're also sent to the platform). Served by /api/files/<id> to the person who sent it
+ * and to whoever can see its chat (lib/ownership.ts).
  */
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -54,12 +55,13 @@ export function attachmentLabel(f: { name: string; mime: string; voice?: boolean
   return kind === "image" ? "📷 Photo" : kind === "video" ? `🎬 ${f.name}` : kind === "audio" ? `🎵 ${f.name}` : `📎 ${f.name}`;
 }
 
-export async function saveUpload(f: OutgoingFile): Promise<Attachment> {
+/** `to`: the chat it is sent to and the app user sending it, who may open it later. */
+export async function saveUpload(f: OutgoingFile, to: { conversationId: string; by?: string }): Promise<Attachment> {
   const id = randomUUID();
   await putFile(`uploads/${id}`, f.data, f.mime);
   // Name and type go in the database, not a .json file next to it: on Vercel each stored file
   // costs a Blob operation (the free plan has few), and reading the database is cheaper.
-  await setMeta(`upload:${id}`, JSON.stringify({ name: f.name, mime: f.mime, size: f.data.length }));
+  await setMeta(`upload:${id}`, JSON.stringify({ name: f.name, mime: f.mime, size: f.data.length, conversationId: to.conversationId, by: to.by }));
   return {
     kind: attachmentKind(f),
     url: `/api/files/${id}`,
@@ -72,21 +74,26 @@ export async function saveUpload(f: OutgoingFile): Promise<Attachment> {
   };
 }
 
-/** An upload's storage key, name and type; null if there's no such upload. */
-export async function findUpload(id: string): Promise<{ key: string; name: string; mime: string } | null> {
+type UploadInfo = { name: string; mime: string; conversationId?: string; by?: string };
+
+/**
+ * An upload's storage key, name and type, and the chat it was sent to and by whom (missing on files sent
+ * before that was recorded); null if there's no such upload.
+ */
+export async function findUpload(id: string): Promise<({ key: string } & UploadInfo) | null> {
   if (!ID_RE.test(id)) return null;
   const saved = await getMeta(`upload:${id}`);
-  let meta: { name: string; mime: string } | null = null;
+  let meta: UploadInfo | null = null;
   if (typeof saved === "string") {
     try {
-      meta = JSON.parse(saved) as { name: string; mime: string };
+      meta = JSON.parse(saved) as UploadInfo;
     } catch {
       meta = null;
     }
   }
   // Files sent before this change have a .json file instead.
-  meta ??= await getJson<{ name: string; mime: string }>(`uploads/${id}.json`);
-  return meta ? { key: `uploads/${id}`, name: meta.name, mime: meta.mime } : null;
+  meta ??= await getJson<UploadInfo>(`uploads/${id}.json`);
+  return meta ? { key: `uploads/${id}`, name: meta.name, mime: meta.mime, conversationId: meta.conversationId, by: meta.by } : null;
 }
 
 

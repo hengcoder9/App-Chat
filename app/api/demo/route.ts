@@ -1,4 +1,4 @@
-import { requireUser } from "@/lib/auth";
+import { requireAdmin, requireUser } from "@/lib/auth";
 import { clearDemo, demoEnabled, simulateIncoming } from "@/lib/demo";
 import type { Platform } from "@/lib/types";
 
@@ -12,8 +12,9 @@ export async function POST(req: Request) {
   return r ? Response.json(r) : Response.json({ error: "No sample chats left" }, { status: 404 });
 }
 
+// Sample chats are shared by everyone, so only an admin removes them.
 export async function DELETE() {
-  const auth = await requireUser();
+  const auth = await requireAdmin();
   if (auth instanceof Response) return auth;
   await clearDemo();
   return Response.json({ ok: true });

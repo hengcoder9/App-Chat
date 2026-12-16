@@ -2,7 +2,7 @@ import { getMeta, listConversations, messagesSince } from "./store";
 
 /** Meta key: when "Reset dashboard stats" was used (Admin → Data). Messages before it are not counted. */
 export const STATS_SINCE_KEY = "stats.since";
-import type { Message, Platform } from "./types";
+import type { Conversation, Message, Platform } from "./types";
 
 export interface StatsQuery {
   days: number;
@@ -10,6 +10,8 @@ export interface StatsQuery {
   includeSamples: boolean;
   /** Viewer's UTC offset in minutes (as returned by Date.getTimezoneOffset). */
   tzOffset: number;
+  /** Only these chats count (the viewer's, see lib/ownership.ts; for admins maybe one member's). */
+  visible: (c: Conversation) => boolean;
 }
 
 export interface Totals {
@@ -35,6 +37,8 @@ export interface Stats {
   /** [weekday 0=Mon..6=Sun][hour 0..23] message counts. */
   heat: number[][];
   top: { id: string; title: string; platform: Platform; received: number; sent: number; lastAt: number; sample: boolean }[];
+  /** Admins only, with two or more: the people who own chats, for the member filter (?owner=). */
+  owners?: { id: string; name: string }[];
 }
 
 const DAY = 86_400_000;
@@ -98,7 +102,8 @@ export async function computeStats(q: StatsQuery): Promise<Stats> {
   const to = now + 1;
   const prevFrom = from - days * DAY;
 
-  const [all, older, sinceRaw] = await Promise.all([listConversations(), messagesSince(prevFrom), getMeta(STATS_SINCE_KEY)]);
+  const [everything, older, sinceRaw] = await Promise.all([listConversations(), messagesSince(prevFrom), getMeta(STATS_SINCE_KEY)]);
+  const all = everything.filter(q.visible);
   // Stats were reset on /admin: count only what came after.
   const since = Number(sinceRaw ?? 0) || 0;
   const recent = since ? older.filter((m) => m.at >= since) : older;
