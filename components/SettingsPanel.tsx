@@ -7,6 +7,7 @@ import { FacebookCard, TelegramAccountCard } from "./ConnectCards";
 import { Icon, PlatformIcon, paths, platformBg } from "./icons";
 import { UserAvatar, toAvatarDataUrl } from "./UserAvatar";
 import { KHMER_FONTS, currentKhmerFont, setKhmerFont, type KhmerFontId } from "./khmer-fonts";
+import { PhoneTabBar } from "./PhoneTabBar";
 
 export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserChange }: { user: SessionUser; status: AppStatus | null; flash?: string | null; onClose: () => void; onRefresh: () => void; onUserChange: (u: SessionUser) => void }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -52,7 +53,9 @@ export function SettingsPanel({ user, status, flash, onClose, onRefresh, onUserC
           </div>
         </div>
 
-        <div className="space-y-4 p-5 pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)]">
+        {/* Phones: the panel covers the inbox and its bottom menu, so it brings its own (room for it below the cards). */}
+        <PhoneTabBar active="settings" isAdmin={user.role === "admin"} user={user} onChats={onClose} />
+        <div className="space-y-4 p-5 pb-[calc(env(safe-area-inset-bottom,0px)+6rem)] sm:pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)]">
           <AccountCard
             user={user}
             telegramConnected={Boolean(status?.telegramUser.accounts?.some((a) => a.connected && (!a.ownerId || a.ownerId === user.id)))}
