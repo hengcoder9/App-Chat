@@ -37,6 +37,8 @@ export const fbAvatarUrl = (pageId: string, psid: string) => `/api/messenger/ava
 
 const key = (psid: string) => `avatars/fb/${psid}.jpg`;
 
+const g = globalThis as unknown as { __fbPhotoRefusalLogged?: boolean };
+
 const CACHE = { "cache-control": "private, max-age=86400" };
 
 /** Only Facebook's own image hosts: the URL comes from the Graph API, but never fetch anything else. */
@@ -60,8 +62,16 @@ async function fetchAndStore(psid: string, lookup: () => Promise<string | undefi
   try {
     pic = await lookup();
   } catch (e) {
-    console.error(`[messenger] profile photo of ${psid} unavailable:`, (e as Error).message);
-    return lasting(e) ? "none" : "retry";
+    if (!lasting(e)) {
+      console.error(`[messenger] profile photo of ${psid} unavailable:`, (e as Error).message);
+      return "retry";
+    }
+    // Expected until Meta grants the app advanced access: say so once per instance, not once per contact.
+    if (!g.__fbPhotoRefusalLogged) {
+      g.__fbPhotoRefusalLogged = true;
+      console.warn("[messenger] Facebook doesn't share contacts' profile photos with this app yet (needs advanced access via Meta App Review):", (e as Error).message);
+    }
+    return "none";
   }
   const url = facebookImageUrl(pic);
   if (!url) return "none";

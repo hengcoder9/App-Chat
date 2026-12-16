@@ -47,6 +47,39 @@ export interface Conversation {
   source?: "bot" | "user";
   /** Messenger only: the Facebook Page this conversation belongs to. */
   accountId?: string;
+  /*
+   * Your own Telegram accounts only, for chat folders (TgFolder): the kind of chat, whether the person is
+   * in your contacts, and whether the chat is muted / archived / marked as unread in Telegram. Missing until
+   * a sync has seen it.
+   */
+  tgKind?: "user" | "bot" | "group" | "channel";
+  tgContact?: boolean;
+  tgMuted?: boolean;
+  tgArchived?: boolean;
+  /** "Mark as unread" in Telegram: such a chat counts as unread for folders even with no unread messages. */
+  tgUnreadMark?: boolean;
+}
+
+/**
+ * A chat folder of one Telegram account, as set up in the Telegram app. Peers are chat ids (Conversation.externalId).
+ * A chat is in it if it is pinned or included; else not if excluded; else if its kind matches a flag and
+ * none of the exclude* flags rule it out.
+ */
+export interface TgFolder {
+  id: number;
+  title: string;
+  emoticon?: string;
+  pinned: string[];
+  include: string[];
+  exclude: string[];
+  contacts?: boolean;
+  nonContacts?: boolean;
+  groups?: boolean;
+  broadcasts?: boolean;
+  bots?: boolean;
+  excludeMuted?: boolean;
+  excludeRead?: boolean;
+  excludeArchived?: boolean;
 }
 
 export type InboxEvent =

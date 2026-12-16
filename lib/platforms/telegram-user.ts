@@ -28,7 +28,7 @@ import {
 } from "../store";
 import { avatarMissing, dropAvatar, storeAvatar, wantedAvatars } from "../tg-avatars";
 import { ACCOUNTS_KEY, MAIN, accountOf, acctParam, storedAccount, tgConvId, tgKeys } from "../tg-accounts";
-import type { Attachment, Conversation, PlatformStatus, TelegramAccount, TelegramLoginState } from "../types";
+import type { Attachment, Conversation, PlatformStatus, TelegramAccount, TelegramLoginState, TgFolder } from "../types";
 import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads";
 
 /*
@@ -51,7 +51,8 @@ import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads"
  * Store keys of one account (tgKeys): session, me (display name), uid (Telegram user id), owner (app user
  * who connected it), error (why its session was dropped), syncLast / syncError, syncMark (kv throttle),
  * flood (kv: Telegram asked to wait until then), peer: (access keys), top: (newest imported message id
- * per chat), readPending: (reads Telegram wasn't told yet: "<newest id read>:<when>"), hist: (history loaded).
+ * per chat), readPending: (reads Telegram wasn't told yet: "<newest id read>:<when>"), hist: (history loaded),
+ * folders / foldersAt / muteDefaults (the account's chat folders, when they were last fetched, default mutes).
  */
 
 const SYNC_EVERY = 20_000;
@@ -607,10 +608,156 @@ function photoUrl(acct: string, peerId: string, entity: unknown): string | undef
 
 const photoIdOf = (url?: string) => /[?&]photo=(\d+)/.exec(url ?? "")?.[1];
 
-/** Brings a stored chat's name (if it was a placeholder) and photo in line with Telegram. Returns what changed. */
-function reconcile(acct: string, conv: Conversation, peerId: string, entity: unknown): { changed: boolean; oldPhoto?: string } {
+/* ---------- chat folders ---------- */
+
+/** What chat folders match on: the chat's kind and contact flag (from its entity), muted / archived / marked unread (from its dialog). */
+type ChatAttrs = Pick<Conversation, "tgKind" | "tgContact" | "tgMuted" | "tgArchived" | "tgUnreadMark">;
+/** Muted / archived / marked unread, known only from the dialog list (the sync passes them on). */
+type DialogState = Pick<ChatAttrs, "tgMuted" | "tgArchived" | "tgUnreadMark">;
+/** The account's default "muted until" (unix seconds) for each kind of chat, as set in Telegram's notification settings. */
+type MuteDefaults = { users?: number; chats?: number; broadcasts?: number };
+
+/** Kind of chat and contact flag from its entity; nothing for an unknown one. */
+function chatKind(e: unknown): Pick<ChatAttrs, "tgKind" | "tgContact"> {
+  if (e instanceof Api.User) {
+    if (e.bot) return { tgKind: "bot", tgContact: false };
+    // A "min" copy (inside an update) doesn't carry the contact flag: leave it as stored.
+    return e.min ? { tgKind: "user" } : { tgKind: "user", tgContact: Boolean(e.contact) };
+  }
+  if (e instanceof Api.Chat || e instanceof Api.ChatForbidden) return { tgKind: "group" };
+  if (e instanceof Api.Channel || e instanceof Api.ChannelForbidden) return { tgKind: e.broadcast ? "channel" : "group" };
+  return {};
+}
+
+/** Muted / archived / marked unread as Telegram shows them for a chat of the dialog list. */
+function dialogState(d: { entity?: unknown; archived?: boolean; folderId?: number; dialog?: Api.Dialog }, defaults: MuteDefaults): DialogState {
+  const kind = chatKind(d.entity).tgKind;
+  const scope = kind === "user" || kind === "bot" ? "users" : kind === "group" ? "chats" : kind === "channel" ? "broadcasts" : undefined;
+  // No mute of its own (the field is left out, not 0): the chat follows the account's default for its kind.
+  const muteUntil = d.dialog?.notifySettings?.muteUntil ?? (scope ? defaults[scope] : undefined) ?? 0;
+  return {
+    tgMuted: muteUntil > Date.now() / 1000,
+    tgArchived: Boolean(d.archived || d.folderId === 1),
+    tgUnreadMark: Boolean(d.dialog?.unreadMark),
+  };
+}
+
+function parseMuteDefaults(raw: unknown): MuteDefaults {
+  try {
+    return typeof raw === "string" ? (JSON.parse(raw) as MuteDefaults) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Folders are fetched at most this often, or again after this when the last try failed and none is stored. */
+const FOLDERS_EVERY = 5 * 60_000;
+const FOLDERS_RETRY = 60_000;
+
+/** A folder's peer as a chat id (Conversation.externalId); "self" is Saved Messages, i.e. your own user id. */
+function folderPeer(p: Api.TypeInputPeer, self: string | undefined): string | undefined {
+  if (p instanceof Api.InputPeerSelf) return self;
+  try {
+    return utils.getPeerId(p);
+  } catch {
+    return undefined;
+  }
+}
+
+function toFolder(f: Api.TypeDialogFilter, self: string | undefined): TgFolder | null {
+  // DialogFilterDefault is Telegram's own "All chats": the inbox shows that anyway.
+  if (!(f instanceof Api.DialogFilter || f instanceof Api.DialogFilterChatlist)) return null;
+  const peers = (list: Api.TypeInputPeer[] | undefined) => (list ?? []).map((p) => folderPeer(p, self)).filter((p): p is string => Boolean(p));
+  const t = f.title as Api.TypeTextWithEntities | string | undefined;
+  const base = { id: f.id, title: (typeof t === "string" ? t : t?.text) || "Folder", emoticon: f.emoticon || undefined, pinned: peers(f.pinnedPeers), include: peers(f.includePeers) };
+  // A shared folder (chat list) holds only the chats put in it.
+  if (f instanceof Api.DialogFilterChatlist) return { ...base, exclude: [] };
+  return {
+    ...base,
+    exclude: peers(f.excludePeers),
+    contacts: f.contacts || undefined,
+    nonContacts: f.nonContacts || undefined,
+    groups: f.groups || undefined,
+    broadcasts: f.broadcasts || undefined,
+    bots: f.bots || undefined,
+    excludeMuted: f.excludeMuted || undefined,
+    excludeRead: f.excludeRead || undefined,
+    excludeArchived: f.excludeArchived || undefined,
+  };
+}
+
+/**
+ * Stores the account's chat folders (for the inbox's folder chips) and its default mutes, at most every few
+ * minutes. `self`: the account's own user id (for Saved Messages in a folder).
+ * A failure keeps the stored values and never fails the sync, except a flood wait, which stops it like elsewhere.
+ */
+async function syncFolders(client: TelegramClient, acct: string, self: string | undefined) {
+  const K = tgKeys(acct);
+  // Only the stamp is read on most syncs; negative means the last try failed with no list stored.
+  const at = Number((await getMeta(K.foldersAt)) ?? 0) || 0;
+  if (at && Date.now() - Math.abs(at) < (at < 0 ? FOLDERS_RETRY : FOLDERS_EVERY)) return;
+  const [stored, oldMute] = await Promise.all([getMeta(K.folders), getMeta(K.muteDefaults)]);
+  // Stamped before asking, so a flood wait or a crash doesn't make every sync ask again.
+  await setMeta(K.foldersAt, stored == null ? -Date.now() : Date.now());
+  try {
+    const res = await client.invoke(new Api.messages.GetDialogFilters());
+    const folders = (res.filters ?? []).map((f) => toFolder(f, self)).filter((f): f is TgFolder => f != null);
+    const json = JSON.stringify(folders);
+    if (json !== stored) await setMeta(K.folders, json);
+    if (stored == null) await setMeta(K.foldersAt, Date.now());
+  } catch (e) {
+    if (floodSeconds(e)) throw e;
+    console.error(`[telegram account ${acct}] chat folders not available:`, errCode(e));
+  }
+  try {
+    // A chat without a mute of its own follows these (Settings > Notifications), and so does "Exclude muted".
+    const mute: MuteDefaults = {};
+    const scopes = { users: new Api.InputNotifyUsers(), chats: new Api.InputNotifyChats(), broadcasts: new Api.InputNotifyBroadcasts() };
+    for (const [k, peer] of Object.entries(scopes) as [keyof MuteDefaults, Api.TypeInputNotifyPeer][]) {
+      const s = await client.invoke(new Api.account.GetNotifySettings({ peer }));
+      mute[k] = s.muteUntil ?? 0;
+    }
+    const json = JSON.stringify(mute);
+    if (json !== oldMute) await setMeta(K.muteDefaults, json);
+  } catch (e) {
+    if (floodSeconds(e)) throw e;
+    console.error(`[telegram account ${acct}] default mutes not available:`, errCode(e));
+  }
+}
+
+/** Every connected account's chat folders, as last fetched by the sync (an account not fetched yet has none). */
+export async function telegramFolders(): Promise<Record<string, TgFolder[]>> {
+  await loadSettings();
+  if (!telegramUserAvailable()) return {};
+  const out: Record<string, TgFolder[]> = {};
+  for (const acct of await connectedAccounts()) {
+    let list: TgFolder[] = [];
+    try {
+      const raw = await getMeta(tgKeys(acct).folders);
+      if (typeof raw === "string") list = JSON.parse(raw) as TgFolder[];
+    } catch {
+      /* unreadable: none until the next fetch */
+    }
+    out[acct] = list;
+  }
+  return out;
+}
+
+/**
+ * Brings a stored chat's name (if it was a placeholder), photo and folder attributes in line with Telegram.
+ * `state`: muted / archived from the dialog list, when known. Returns what changed.
+ */
+function reconcile(acct: string, conv: Conversation, peerId: string, entity: unknown, state?: DialogState): { changed: boolean; oldPhoto?: string } {
   let changed = false;
   let oldPhoto: string | undefined;
+  const attrs: ChatAttrs = { ...chatKind(entity), ...state };
+  for (const k of Object.keys(attrs) as (keyof ChatAttrs)[]) {
+    const v = attrs[k];
+    if (v !== undefined && conv[k] !== v) {
+      (conv as Record<keyof ChatAttrs, unknown>)[k] = v;
+      changed = true;
+    }
+  }
   if (entity && (conv.title === "Telegram chat" || !conv.subtitle)) {
     const info = entityInfo(entity);
     if (info.title !== "Telegram chat" && (conv.title !== info.title || conv.subtitle !== info.subtitle)) {
@@ -630,19 +777,20 @@ function reconcile(acct: string, conv: Conversation, peerId: string, entity: unk
 }
 
 /**
- * Applies name/photo/unread changes to a stored chat and tells open inboxes.
+ * Applies name/photo/folder attribute/unread changes to a stored chat and tells open inboxes.
  * `hint`: a copy read earlier; when it shows nothing would change, the chat isn't read again.
+ * `state`: muted / archived from the dialog list (the sync knows them; other callers don't).
  */
-async function refreshConversation(acct: string, peerId: string, entity: unknown, unread?: number, hint?: Conversation) {
+async function refreshConversation(acct: string, peerId: string, entity: unknown, unread?: number, hint?: Conversation, state?: DialogState) {
   const id = tgConvId(acct, peerId);
   if (hint) {
     const probe = { ...hint };
-    if (!reconcile(acct, probe, peerId, entity).changed && (unread == null || probe.unread === unread)) return;
+    if (!reconcile(acct, probe, peerId, entity, state).changed && (unread == null || probe.unread === unread)) return;
   }
   // Read it fresh: a message may have arrived since the hint was read.
   const conv = await getConversation(id);
   if (!conv) return;
-  const { changed, oldPhoto } = reconcile(acct, conv, peerId, entity);
+  const { changed, oldPhoto } = reconcile(acct, conv, peerId, entity, state);
   const unreadChanged = unread != null && conv.unread !== unread;
   if (unreadChanged) conv.unread = unread;
   if (!changed && !unreadChanged) return;
@@ -712,6 +860,7 @@ async function ingestMessage(acct: string, msg: Api.Message, opts: { chat?: unkn
     title: info.title,
     subtitle: info.subtitle,
     avatarUrl: photoUrl(acct, peerId, chat),
+    tg: chatKind(chat),
     messageId: `${peerId}:${msg.id}`,
     direction: msg.out ? "out" : "in",
     senderName,
@@ -786,12 +935,24 @@ async function syncBody(client: TelegramClient, until: number, ctx: Ctx) {
   const READ_PENDING = K.readPending;
   const SESSION_KEY = K.session;
   const firstRun = (await getMeta(K.syncLast)) == null;
-  const [convList, known, tops, pendingReads] = await Promise.all([listConversations(), metaWithPrefix(PEER), metaWithPrefix(TOP), metaWithPrefix(READ_PENDING)]);
+  const [convList, known, tops, pendingReads, uid, muteRaw] = await Promise.all([
+    listConversations(),
+    metaWithPrefix(PEER),
+    metaWithPrefix(TOP),
+    metaWithPrefix(READ_PENDING),
+    getMeta(K.uid),
+    getMeta(K.muteDefaults),
+  ]);
   const convs = new Map(convList.map((c) => [c.id, c]));
+  const muteDefaults = parseMuteDefaults(muteRaw);
+  let self = uid == null ? undefined : String(uid);
   // Accounts connected before user ids were recorded: note it now, so signing in again replaces this account.
-  if ((await getMeta(K.uid)) == null) {
+  if (self == null) {
     const me = (await client.getMe().catch(() => null)) as Api.User | null;
-    if (me?.id && (await getMeta(SESSION_KEY)) === ctx.sealed) await setMeta(K.uid, me.id.toString());
+    if (me?.id && (await getMeta(SESSION_KEY)) === ctx.sealed) {
+      self = me.id.toString();
+      await setMeta(K.uid, self);
+    }
   }
   let fetches = 0;
   let checkedAt = Date.now();
@@ -854,8 +1015,11 @@ async function syncBody(client: TelegramClient, until: number, ctx: Ctx) {
         unread = undefined; // keep it read here; tried again next sync
       }
     }
-    if (ingested || convs.has(id)) await refreshConversation(acct, peerId, d.entity, unread, ingested ? undefined : convs.get(id));
+    if (ingested || convs.has(id)) await refreshConversation(acct, peerId, d.entity, unread, ingested ? undefined : convs.get(id), dialogState(d, muteDefaults));
   }
+
+  // Chat folders, on the same connection (fetched every few minutes, not every sync).
+  if (await carryOn()) await syncFolders(client, acct, self);
 
   // Chat photos that browsers asked for (see lib/tg-avatars.ts).
   for (const w of await wantedAvatars(acct, MAX_PHOTOS)) {
@@ -956,15 +1120,18 @@ export async function sendTelegramUser(acct: string, peerId: string, text: strin
 /**
  * Marks a chat read on Telegram too. Best effort: never throws. If Telegram can't be told now (e.g. another
  * instance is busy with the account), the next sync does it, so the chat doesn't turn unread again.
+ * `clearMark`: the chat was marked as unread in Telegram; its apps drop that mark when the chat is opened.
  */
-export async function markReadTelegramUser(acct: string, peerId: string): Promise<void> {
+export async function markReadTelegramUser(acct: string, peerId: string, clearMark = false): Promise<void> {
   const K = tgKeys(acct);
   try {
     if (!(await hasSession(acct))) return;
     await withTelegram(
       acct,
       async (client) => {
-        await client.markAsRead(await resolvePeer(client, acct, peerId));
+        const peer = await resolvePeer(client, acct, peerId);
+        await client.markAsRead(peer);
+        if (clearMark) await client.invoke(new Api.messages.MarkDialogUnread({ peer: new Api.InputDialogPeer({ peer }), unread: false }));
       },
       { waitMs: 10_000, timeoutMs: 15_000, what: "Marking read" },
     );
@@ -1105,7 +1272,7 @@ export async function logoutTelegramUser(acct: string): Promise<void> {
       }
     }
   }
-  await Promise.all([K.session, K.me, K.uid, K.owner, K.error, K.syncLast, K.syncError].map((k) => deleteMeta(k)));
+  await Promise.all([K.session, K.me, K.uid, K.owner, K.error, K.syncLast, K.syncError, K.folders, K.foldersAt, K.muteDefaults].map((k) => deleteMeta(k)));
   for (const conv of await listConversations()) if (conv.platform === "telegram" && conv.source === "user" && accountOf(conv) === acct) await deleteConversation(conv.id);
   for (const prefix of [K.hist, K.peer, K.top, K.readPending, K.want]) await deleteMeta(prefix, true);
   if (acct !== MAIN) await lockLogin(async () => saveAccounts((await listAccounts()).filter((a) => a !== acct)));

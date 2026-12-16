@@ -22,6 +22,21 @@ function blob(): boolean {
 
 /** The HTTP status in a Blob "Failed to fetch blob: 416 …" error, if any. */
 const blobStatus = (e: unknown) => Number(/: (\d{3})\b/.exec((e as Error)?.message ?? "")?.[1] ?? 0);
+
+/**
+ * Blob get() with a short retry for network failures ("fetch failed": seen when a page asks for dozens of
+ * photos in the same second). Answers from the store (404, 416, …) are not retried.
+ */
+async function getBlob(key: string, opts: Parameters<typeof get>[1]): ReturnType<typeof get> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await get(key, opts);
+    } catch (e) {
+      if (blobStatus(e) || attempt >= 2) throw e;
+      await new Promise((r) => setTimeout(r, 150 * (attempt + 1) + Math.random() * 100));
+    }
+  }
+}
 const DIR = path.join(process.cwd(), "data");
 
 /** Keys are made by this app from validated parts; this keeps them from leaving data/ anyway. */
@@ -47,7 +62,7 @@ export async function putFile(key: string, data: Buffer | Uint8Array, mime: stri
  */
 export async function readFile(key: string): Promise<Buffer | null> {
   if (blob()) {
-    const r = await get(key, { access: "private", useCache: false });
+    const r = await getBlob(key, { access: "private", useCache: false });
     if (!r || r.statusCode !== 200) return null;
     return Buffer.from(await new Response(r.stream).arrayBuffer());
   }
@@ -100,7 +115,7 @@ export async function serveStored(req: Request, key: string, mime: string, name:
   if (blob()) {
     let r: Awaited<ReturnType<typeof get>>;
     try {
-      r = await get(key, { access: "private", headers: range ? { range } : undefined });
+      r = await getBlob(key, { access: "private", headers: range ? { range } : undefined });
     } catch (e) {
       if (blobStatus(e) === 416) {
         // A range past the end: say how big the file is, as a 416 should (players then ask again).

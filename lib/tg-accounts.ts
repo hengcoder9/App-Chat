@@ -47,6 +47,14 @@ export function tgKeys(acct: string) {
     readPending: `tgu.readPending${s}:`,
     hist: `tgu.hist${s}:`,
     want: `tg.wantAvatar${s}:`,
+    /**
+     * The account's chat folders (JSON list of TgFolder), and when they were last fetched (negative: that try
+     * failed with none stored, so the next one comes sooner).
+     */
+    folders: `tg.folders.list${s}`,
+    foldersAt: `tg.folders.at${s}`,
+    /** Default mute of private chats, groups and channels (JSON MuteDefaults), fetched with the folders. */
+    muteDefaults: `tg.folders.mute${s}`,
     lease: `telegram${s}`,
   };
 }

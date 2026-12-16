@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { Platform } from "@/lib/types";
 
 export function MessengerIcon({ className = "size-4" }: { className?: string }) {
@@ -18,6 +19,45 @@ export function TelegramIcon({ className = "size-4" }: { className?: string }) {
 
 export function PlatformIcon({ platform, className }: { platform: Platform; className?: string }) {
   return platform === "telegram" ? <TelegramIcon className={className} /> : <MessengerIcon className={className} />;
+}
+
+/**
+ * The app's own badge on a chat photo, in each platform's colours: Telegram's blue circle with the
+ * paper plane, Messenger's blue-purple-pink circle with the lightning bolt. Size and ring come from className.
+ */
+export function PlatformBadge({ platform, className = "size-[18px]" }: { platform: Platform; className?: string }) {
+  // Each badge needs its own gradient id: dozens are on screen at once, and some are removed as lists change.
+  // (React's ids may contain characters that url(#…) doesn't accept, so keep only safe ones.)
+  const id = `pb-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  if (platform === "telegram") {
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden>
+        <defs>
+          <linearGradient id={id} x1="12" y1="0" x2="12" y2="24" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#37BBFE" />
+            <stop offset="1" stopColor="#007DBB" />
+          </linearGradient>
+        </defs>
+        <circle cx="12" cy="12" r="12" fill={`url(#${id})`} />
+        <path fill="#fff" d="M5.4 11.8 16.6 7.5c.5-.2 1 .1.8.9l-1.9 9c-.1.6-.5.8-1 .5l-2.9-2.2-1.4 1.4c-.2.2-.3.3-.6.3l.2-3 5.4-4.9c.2-.2 0-.3-.3-.1l-6.7 4.2-2.9-.9c-.6-.2-.6-.6.1-.9Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden>
+      <defs>
+        <radialGradient id={id} cx="4" cy="24" r="26" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#0099FF" />
+          <stop offset=".6" stopColor="#A033FF" />
+          <stop offset=".9" stopColor="#FF5280" />
+          <stop offset="1" stopColor="#FF7061" />
+        </radialGradient>
+      </defs>
+      <circle cx="12" cy="12" r="12" fill={`url(#${id})`} />
+      {/* Stroked rather than filled: a filled bolt is too thin to read at badge size. */}
+      <path d="m6.2 14.4 4-4.2 3 2.6 4.6-3.2" fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
 }
 
 export const platformName = (p: Platform) => (p === "telegram" ? "Telegram" : "Messenger");

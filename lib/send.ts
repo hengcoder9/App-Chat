@@ -111,15 +111,16 @@ export async function sendToConversation(
 
 export async function markRead(conversationId: string): Promise<Conversation | undefined> {
   const conv = await getConversation(conversationId);
-  if (!conv || conv.unread === 0) return conv;
+  // A chat marked as unread in Telegram counts too: opening it drops the mark, as in Telegram.
+  if (!conv || (conv.unread === 0 && !conv.tgUnreadMark)) return conv;
   // Also mark it read on the platform, so it doesn't stay unread in the native app.
   // after(): the browser needn't wait for that, but it must still finish on serverless.
   if (!conv.demo) {
-    if (conv.platform === "telegram" && conv.source === "user") after(() => markReadTelegramUser(accountOf(conv), conv.externalId));
+    if (conv.platform === "telegram" && conv.source === "user") after(() => markReadTelegramUser(accountOf(conv), conv.externalId, Boolean(conv.tgUnreadMark)));
     if (conv.platform === "messenger") after(() => markSeenMessenger(conv.externalId, conv.accountId).catch(() => {}));
   }
   // Only unread changes: a message arriving meanwhile keeps its lastText/lastAt.
-  const updated = await updateConversation(conversationId, { set: { unread: 0 } });
+  const updated = await updateConversation(conversationId, { set: conv.tgUnreadMark ? { unread: 0, tgUnreadMark: false } : { unread: 0 } });
   if (updated) await publish({ type: "conversation", conversation: updated });
   return updated;
 }

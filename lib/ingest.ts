@@ -43,6 +43,8 @@ export interface IncomingInput {
   accountId?: string;
   /** Set false when importing history, so old messages don't count as unread. */
   countUnread?: boolean;
+  /** Your own Telegram accounts: the chat's kind and contact flag, for chat folders. */
+  tg?: Pick<Conversation, "tgKind" | "tgContact">;
 }
 
 /** Stores a message coming from a platform (or sent by us) and records the change for open inboxes. */
@@ -101,6 +103,7 @@ export async function ingest(input: IncomingInput): Promise<{ message: Message; 
       demo: input.demo,
       source: input.source,
       accountId: input.accountId,
+      ...input.tg,
       // A reply (from here or from the native app) means the chat has been read.
       unread: input.countUnread !== false && input.direction === "out" ? 0 : undefined,
     },

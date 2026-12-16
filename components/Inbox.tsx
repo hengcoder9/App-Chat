@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { upload } from "@vercel/blob/client";
-import type { AppStatus, Conversation, InboxEvent, Message, Platform, SessionUser } from "@/lib/types";
-import { Icon, PlatformIcon, paths, platformBg, platformName, platformText } from "./icons";
+import type { AppStatus, Conversation, InboxEvent, Message, Platform, SessionUser, TgFolder } from "@/lib/types";
+import { Icon, PlatformBadge, PlatformIcon, paths, platformName, platformText } from "./icons";
 import { SettingsPanel } from "./SettingsPanel";
 import { UserAvatar } from "./UserAvatar";
 import { AttachmentView } from "./Attachments";
@@ -40,9 +40,7 @@ function Avatar({ c, size = "size-11" }: { c: Conversation; size?: string }) {
       ) : (
         <div className={`${size} ${color} grid place-items-center rounded-full text-sm font-semibold text-white`}>{initials(c.title)}</div>
       )}
-      <span className={`absolute -right-0.5 -bottom-0.5 grid size-[18px] place-items-center rounded-full ring-2 ring-white ${platformBg(c.platform)} text-white`}>
-        <PlatformIcon platform={c.platform} className="size-[11px]" />
-      </span>
+      <PlatformBadge platform={c.platform} className="absolute -right-0.5 -bottom-0.5 size-[18px] rounded-full bg-white ring-2 ring-white" />
     </div>
   );
 }
@@ -64,6 +62,27 @@ function dayLabel(at: number) {
   if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
   return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
 }
+
+/**
+ * Whether a chat of the folder's account is in a Telegram chat folder, by Telegram's own rules: pinned or
+ * included chats always are, excluded ones never; any other must be of a kind the folder takes, and is
+ * then left out if it is muted, read or archived when the folder says so. A chat whose kind isn't known
+ * yet (not synced since folders came in) is only in folders that list it. A chat marked as unread counts
+ * as unread; so does the open one (`open`): Telegram keeps it in a folder of unread chats until you leave it.
+ */
+function inFolder(c: Conversation, f: TgFolder, open = false): boolean {
+  const peer = c.externalId;
+  if (f.pinned.includes(peer) || f.include.includes(peer)) return true;
+  if (f.exclude.includes(peer)) return false;
+  const k = c.tgKind;
+  const kindMatches =
+    (k === "user" && (c.tgContact ? f.contacts : f.nonContacts)) || (k === "bot" && f.bots) || (k === "group" && f.groups) || (k === "channel" && f.broadcasts);
+  if (!kindMatches) return false;
+  return !((f.excludeMuted && c.tgMuted) || (f.excludeRead && c.unread === 0 && !c.tgUnreadMark && !open) || (f.excludeArchived && c.tgArchived));
+}
+
+/** How often the Telegram folders are asked for while the Telegram filter is open (the sync refreshes them every few minutes). */
+const FOLDERS_POLL_MS = 60_000;
 
 /** fetch() that sends the user back to /login when the session has expired. */
 async function api(input: string, init?: RequestInit) {
@@ -168,6 +187,9 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   const [filter, setFilter] = useState<Filter>("all");
   /** With several Telegram accounts: show only this one's chats (null: all). */
   const [tgAccount, setTgAccount] = useState<string | null>(null);
+  /** Telegram chat folders of each connected account (last answer kept), and the folder picked (null: all chats). */
+  const [tgFolders, setTgFolders] = useState<Record<string, TgFolder[]>>({});
+  const [tgFolder, setTgFolder] = useState<{ acct: string; id: number } | null>(null);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<Status | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -204,7 +226,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
 
   const markRead = useCallback((id: string) => {
     void api(`/api/conversations/${encodeURIComponent(id)}/read`, { method: "POST" }).catch(() => {});
-    setConversations((s) => (s[id] ? { ...s, [id]: { ...s[id], unread: 0 } } : s));
+    setConversations((s) => (s[id] ? { ...s, [id]: { ...s[id], unread: 0, tgUnreadMark: false } } : s));
   }, []);
 
   /** Adds or replaces a message in its chat, if that chat's messages are loaded (others load when opened). */
@@ -275,6 +297,32 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
       document.removeEventListener("visibilitychange", wake);
     };
   }, [loadStatus]);
+
+  // Telegram chat folders: only while the Telegram filter is open, then every minute while the tab is looked at.
+  const tgUserConnected = Boolean(status?.telegramUser.connected);
+  useEffect(() => {
+    if (filter !== "telegram" || !tgUserConnected) return;
+    let stopped = false;
+    const load = () =>
+      void api("/api/telegram/folders")
+        .then((r) => (r.ok ? (r.json() as Promise<{ accounts?: Record<string, TgFolder[]> }>) : null))
+        .then((d) => {
+          if (stopped || !d?.accounts) return;
+          const accounts = d.accounts;
+          setTgFolders(accounts);
+          // The picked folder was deleted in Telegram (or its account signed out): back to all chats.
+          setTgFolder((cur) => (cur && !(accounts[cur.acct] ?? []).some((f) => f.id === cur.id) ? null : cur));
+        })
+        .catch(() => {});
+    load();
+    const t = setInterval(() => {
+      if (document.visibilityState === "visible") load();
+    }, FOLDERS_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(t);
+    };
+  }, [filter, tgUserConnected]);
 
   // Live updates: ask the server what changed every few seconds (one request at a time).
   useEffect(() => {
@@ -487,16 +535,44 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     return list.length > 1 ? list.map((a) => ({ id: a.id, name: (a.name ?? "Account").replace(/\s*\(.*\)$/, "") || "Account" })) : [];
   }, [status]);
   const accountName = (c: Conversation) => (c.platform === "telegram" && c.source === "user" ? tgAccounts.find((a) => a.id === (c.accountId || "main"))?.name : undefined);
+  /**
+   * The account whose chat folders are shown: the picked account, or the only connected one. None with
+   * several accounts and "All accounts" picked: their folders differ, so there is no one set to show.
+   */
+  const folderAcct = useMemo(() => {
+    if (filter !== "telegram") return null;
+    if (tgAccount && tgAccounts.some((a) => a.id === tgAccount)) return tgAccount;
+    if (tgAccounts.length > 0) return null;
+    const live = (status?.telegramUser.accounts ?? []).filter((a) => a.connected);
+    return live.length === 1 ? live[0].id : null;
+  }, [filter, tgAccount, tgAccounts, status]);
+  const folders = useMemo(() => (folderAcct ? (tgFolders[folderAcct] ?? []) : []), [folderAcct, tgFolders]);
+  const folder = tgFolder && tgFolder.acct === folderAcct ? (folders.find((f) => f.id === tgFolder.id) ?? null) : null;
+  /** Chats of the folder account (only those can be in its folders). */
+  const ofFolderAcct = useCallback((c: Conversation) => c.platform === "telegram" && c.source === "user" && (c.accountId || "main") === folderAcct, [folderAcct]);
+  const folderUnread = useMemo(() => {
+    const u: Record<number, number> = {};
+    for (const f of folders) u[f.id] = all.reduce((n, c) => (ofFolderAcct(c) && inFolder(c, f) ? n + c.unread : n), 0);
+    return u;
+  }, [all, folders, ofFolderAcct]);
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     const acct = filter === "telegram" && tgAccounts.some((a) => a.id === tgAccount) ? tgAccount : null;
-    return all.filter(
+    const list = all.filter(
       (c) =>
         (filter === "all" || c.platform === filter) &&
         (!acct || (c.source === "user" && (c.accountId || "main") === acct)) &&
+        (!folder || (ofFolderAcct(c) && inFolder(c, folder, c.id === activeId))) &&
         (!q || c.title.toLowerCase().includes(q) || c.lastText.toLowerCase().includes(q)),
     );
-  }, [all, filter, query, tgAccount, tgAccounts]);
+    if (!folder?.pinned.length) return list;
+    // Pinned chats first, in the folder's order, as in Telegram (sort is stable: the rest stay newest first).
+    const rank = (c: Conversation) => {
+      const i = folder.pinned.indexOf(c.externalId);
+      return i < 0 ? folder.pinned.length : i;
+    };
+    return list.sort((a, b) => rank(a) - rank(b));
+  }, [all, filter, query, tgAccount, tgAccounts, folder, ofFolderAcct, activeId]);
 
   useEffect(() => {
     document.title = unreadBy.all ? `(${unreadBy.all}) Chating` : "Chating";
@@ -572,12 +648,34 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
               {[{ id: null as string | null, name: "All accounts" }, ...tgAccounts].map((a) => (
                 <button
                   key={a.id ?? "all"}
-                  onClick={() => setTgAccount(a.id)}
+                  onClick={() => {
+                    // Folders belong to one account: another account starts on all its chats.
+                    if (a.id !== tgAccount) setTgFolder(null);
+                    setTgAccount(a.id);
+                  }}
                   className={`shrink-0 rounded-full border px-3 py-0.5 text-xs font-medium transition ${tgAccount === a.id ? "border-telegram bg-telegram/10 text-telegram" : "border-line text-ink/70 hover:bg-paper"}`}
                 >
                   {a.name}
                 </button>
               ))}
+            </div>
+          )}
+          {folderAcct && folders.length > 0 && (
+            <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]">
+              {[null, ...folders].map((f) => {
+                const on = (folder?.id ?? null) === (f?.id ?? null);
+                const unread = f ? folderUnread[f.id] : 0;
+                return (
+                  <button
+                    key={f?.id ?? "all"}
+                    onClick={() => setTgFolder(f ? { acct: folderAcct, id: f.id } : null)}
+                    className={`flex shrink-0 items-center gap-1 rounded-full border px-3 py-0.5 text-xs font-medium transition ${on ? "border-telegram bg-telegram/10 text-telegram" : "border-line text-ink/70 hover:bg-paper"}`}
+                  >
+                    {f ? `${f.emoticon ? `${f.emoticon} ` : ""}${f.title}` : "All chats"}
+                    {unread > 0 && <span className={`rounded-full px-1.5 text-[10px] ${on ? "bg-telegram/15" : "bg-paper"}`}>{unread}</span>}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -610,7 +708,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
             </li>
           ))}
           {visible.length === 0 && (
-            <li className="px-4 py-16 text-center text-sm text-muted">{query ? "No chats match your search." : "No chats yet. Messages will appear here as soon as someone writes to you."}</li>
+            <li className="px-4 py-16 text-center text-sm text-muted">{query ? "No chats match your search." : folder ? "No chats in this folder." : "No chats yet. Messages will appear here as soon as someone writes to you."}</li>
           )}
         </ul>
 
