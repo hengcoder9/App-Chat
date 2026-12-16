@@ -14,6 +14,18 @@ export function previewText(text: string, attachments?: Attachment[]) {
   return a.label ?? { image: "📷 Photo", video: "🎬 Video", audio: "🎤 Voice message", file: "📎 File", sticker: "Sticker", location: "📍 Location", other: "Attachment" }[a.kind];
 }
 
+/**
+ * Whether an echo's attachments can be the ones we're sending: both have none, or the same kind.
+ * (A photo sent from the phone while a voice note uploads here must not be taken as its echo.)
+ * GIFs are sent as files and may come back as video, so a GIF matches any media kind.
+ */
+function sameMedia(mine?: Attachment[], echo?: Attachment[]) {
+  const a = mine?.[0];
+  const b = echo?.[0];
+  if (!a || !b) return !a && !b;
+  return a.kind === b.kind || a.mime === "image/gif";
+}
+
 export interface IncomingInput {
   platform: Platform;
   chatId: string | number;
@@ -56,7 +68,13 @@ export function ingest(input: IncomingInput): { message: Message; conversation: 
   // Match the echo to the copy we already show instead of adding it twice.
   if (input.direction === "out" && message.externalId) {
     const mine = listMessages(id, 50).find(
-      (m) => m.direction === "out" && m.status === "sending" && !m.externalId && m.text === input.text && Math.abs(m.at - at) < 120_000,
+      (m) =>
+        m.direction === "out" &&
+        m.status === "sending" &&
+        !m.externalId &&
+        m.text === input.text &&
+        sameMedia(m.attachments, input.attachments) &&
+        Math.abs(m.at - at) < 120_000,
     );
     if (mine) {
       const updated = updateMessage(id, mine.id, { externalId: message.externalId, status: "sent" });

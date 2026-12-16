@@ -4,6 +4,7 @@ import { ingest } from "../ingest";
 import { seal, unseal } from "../secure";
 import { deleteConversation, getConversation, getMeta, listConversations, setMeta } from "../store";
 import type { Attachment, FacebookPage, PlatformStatus } from "../types";
+import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg } from "../config";
 
 /*
@@ -262,6 +263,24 @@ export async function sendMessenger(psid: string, text: string, pageId?: string)
   if (!token) throw new Error("Messenger is not connected. Use “Continue with Facebook” in Settings.");
   const j = await gpost<{ message_id?: string }>("me/messages", token, { recipient: { id: psid }, messaging_type: "RESPONSE", message: { text } });
   if (!j.message_id) throw new Error("Facebook didn't accept the message.");
+  return j.message_id;
+}
+
+/** Sends a photo, audio, video or file to a Messenger chat (Facebook limit: 25 MB). */
+export async function sendMessengerFile(psid: string, f: OutgoingFile, pageId?: string) {
+  const token = tokenFor(pageId);
+  if (!token) throw new Error("Messenger is not connected. Use “Continue with Facebook” in Settings.");
+  if (f.data.length > 25 * 1024 * 1024) throw new Error("Messenger can send files up to 25 MB.");
+  const kind = attachmentKind(f);
+  const type = kind === "image" || kind === "audio" || kind === "video" ? kind : "file";
+  const form = new FormData();
+  form.set("recipient", JSON.stringify({ id: psid }));
+  form.set("messaging_type", "RESPONSE");
+  form.set("message", JSON.stringify({ attachment: { type, payload: { is_reusable: false } } }));
+  form.set("filedata", new Blob([new Uint8Array(f.data)], { type: f.mime }), f.name);
+  const r = await fetch(`${graph()}/me/messages?access_token=${encodeURIComponent(token)}`, { method: "POST", body: form });
+  const j = (await r.json()) as { message_id?: string; error?: { message: string } };
+  if (!r.ok || j.error || !j.message_id) throw new Error(`Facebook: ${j.error?.message ?? "didn't accept the file"}`);
   return j.message_id;
 }
 

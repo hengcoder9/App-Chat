@@ -2,27 +2,39 @@ import { randomUUID } from "node:crypto";
 import { publish } from "./events";
 import { scheduleDemoReply } from "./demo";
 import { addMessage, getConversation, putConversation, updateMessage } from "./store";
-import { markSeenMessenger, sendMessenger } from "./platforms/messenger";
-import { markReadTelegramUser, sendTelegramUser } from "./platforms/telegram-user";
-import { sendTelegram } from "./platforms/telegram";
+import { previewText } from "./ingest";
+import { markSeenMessenger, sendMessenger, sendMessengerFile } from "./platforms/messenger";
+import { markReadTelegramUser, sendTelegramUser, sendTelegramUserFile } from "./platforms/telegram-user";
+import { sendTelegram, sendTelegramFile } from "./platforms/telegram";
+import { saveUpload, type OutgoingFile } from "./uploads";
 import type { Message } from "./types";
 
-/** Sends a reply through whichever platform the conversation belongs to. */
-export async function sendToConversation(conversationId: string, text: string): Promise<Message> {
+/** Sends a reply (text, and optionally one file / voice message) through the conversation's platform. */
+export async function sendToConversation(conversationId: string, text: string, file?: OutgoingFile): Promise<Message> {
   const conv = getConversation(conversationId);
   if (!conv) throw new Error("Conversation not found");
 
+  // Messenger has no captions: the file and the text are two messages there, so they are two here too
+  // (each gets its own id and echo, and a failed text doesn't mark the delivered file as failed).
+  if (file && text && conv.platform === "messenger" && !conv.demo) {
+    await sendToConversation(conversationId, "", file);
+    return sendToConversation(conversationId, text);
+  }
+
+  // Keep a copy, so the chat can show what was sent (and play / open it).
+  const attachments = file ? [await saveUpload(file)] : undefined;
   const message: Message = {
     id: randomUUID(),
     conversationId,
     platform: conv.platform,
     direction: "out",
     text,
+    attachments,
     at: Date.now(),
     status: "sending",
   };
   addMessage(message);
-  Object.assign(conv, { lastText: text, lastAt: message.at, unread: 0 });
+  Object.assign(conv, { lastText: previewText(text, attachments), lastAt: message.at, unread: 0 });
   putConversation(conv);
   publish({ type: "message", message, conversation: conv });
 
@@ -30,7 +42,11 @@ export async function sendToConversation(conversationId: string, text: string): 
     let externalId: string;
     if (conv.demo) {
       externalId = `demo-${message.id}`;
-      scheduleDemoReply(conv.id, text);
+      scheduleDemoReply(conv.id, text || "📎");
+    } else if (file && conv.platform === "telegram") {
+      externalId = conv.source === "user" ? await sendTelegramUserFile(conv.externalId, file, text) : await sendTelegramFile(conv.externalId, file, text);
+    } else if (file) {
+      externalId = await sendMessengerFile(conv.externalId, file, conv.accountId);
     } else if (conv.platform === "telegram") {
       externalId = conv.source === "user" ? await sendTelegramUser(conv.externalId, text) : await sendTelegram(conv.externalId, text);
     } else {

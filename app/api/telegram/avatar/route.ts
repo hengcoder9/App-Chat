@@ -13,10 +13,12 @@ export async function GET(req: Request) {
   const dc = Number(q.get("dc"));
   if (!INT.test(peer) || !INT.test(photo) || !Number.isInteger(dc) || dc < 1 || dc > 10) return new Response("Bad request", { status: 400 });
 
-  const data = await chatAvatar(peer, photo, dc);
-  // A short cache on misses, so the browser doesn't keep asking for a photo that can't be loaded.
-  if (!data) return new Response("Not found", { status: 404, headers: { "cache-control": "private, max-age=600" } });
-  return new Response(new Uint8Array(data), {
+  const r = await chatAvatar(peer, photo, dc);
+  // No photo: a short cache, so the browser doesn't keep asking.
+  if ("missing" in r) return new Response("Not found", { status: 404, headers: { "cache-control": "private, max-age=600" } });
+  // Not connected yet / timeout / rate limit: don't cache, the page retries.
+  if ("unavailable" in r) return new Response("Try again shortly", { status: 503, headers: { "cache-control": "no-store", "retry-after": "30" } });
+  return new Response(new Uint8Array(r.data), {
     headers: {
       "content-type": "image/jpeg",
       "cache-control": "private, max-age=31536000, immutable",

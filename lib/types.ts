@@ -6,6 +6,13 @@ export interface Attachment {
   kind: "image" | "video" | "audio" | "file" | "sticker" | "location" | "other";
   url?: string;
   label?: string;
+  /** File name, MIME type, size in bytes and (audio/video) length in seconds, when known. */
+  name?: string;
+  mime?: string;
+  size?: number;
+  duration?: number;
+  /** Recorded voice message. */
+  voice?: boolean;
 }
 
 export interface Message {

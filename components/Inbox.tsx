@@ -5,6 +5,8 @@ import type { AppStatus, Conversation, InboxEvent, Message, Platform, SessionUse
 import { Icon, PlatformIcon, paths, platformBg, platformName, platformText } from "./icons";
 import { SettingsPanel } from "./SettingsPanel";
 import { UserAvatar } from "./UserAvatar";
+import { AttachmentView } from "./Attachments";
+import { Composer, type Outgoing } from "./Composer";
 
 type Filter = "all" | Platform;
 
@@ -16,9 +18,17 @@ function initials(name: string) {
 
 function Avatar({ c, size = "size-11" }: { c: Conversation; size?: string }) {
   const color = AVATAR_COLORS[[...c.id].reduce((a, ch) => a + ch.charCodeAt(0), 0) % AVATAR_COLORS.length];
-  // Photos that fail to load (deleted, not reachable) fall back to the initials.
-  const [failed, setFailed] = useState<string | null>(null);
-  const src = c.avatarUrl && c.avatarUrl !== failed ? c.avatarUrl : undefined;
+  // A photo that fails to load shows the initials, and is tried again a couple of times
+  // (it may only be unavailable for a moment, e.g. right after the server restarts).
+  const [fail, setFail] = useState<{ src: string; tries: number; waiting: boolean } | null>(null);
+  const f = fail && fail.src === c.avatarUrl ? fail : null;
+  const src = c.avatarUrl && !f?.waiting ? c.avatarUrl : undefined;
+  useEffect(() => {
+    if (!f?.waiting || f.tries > 2) return;
+    const t = setTimeout(() => setFail({ ...f, waiting: false }), 20_000 * f.tries);
+    return () => clearTimeout(t);
+  }, [f]);
+  const setFailed = (url: string) => setFail({ src: url, tries: (f?.tries ?? 0) + 1, waiting: true });
   return (
     <div className={`relative shrink-0 ${size}`}>
       {src ? (
@@ -313,35 +323,82 @@ function RailButton({ active, onClick, label, badge, dot, children }: { active: 
   );
 }
 
+/** Uploads form data with progress (fetch can't report upload progress). Resolves to an error message or null. */
+function postForm(url: string, form: FormData, onProgress: (p: number) => void): Promise<string | null> {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.onload = () => {
+      if (xhr.status === 401) {
+        window.location.href = "/login";
+        return resolve("Not signed in");
+      }
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(null);
+      let msg = `Upload failed (${xhr.status}).`;
+      try {
+        msg = (JSON.parse(xhr.responseText) as { error?: string }).error ?? msg;
+      } catch {
+        /* not JSON */
+      }
+      resolve(msg);
+    };
+    xhr.onerror = () => resolve("Upload failed. Check your connection.");
+    xhr.send(form);
+  });
+}
+
 function ChatView({ conversation: c, messages, onBack }: { conversation: Conversation; messages?: Message[]; onBack: () => void }) {
-  const [text, setText] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
-  const input = useRef<HTMLTextAreaElement>(null);
+  const addFile = useRef<((f: File) => void) | null>(null);
+  const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
   }, [messages?.length]);
 
-  useEffect(() => input.current?.focus(), []);
-
-  async function send() {
-    const body = text.trim();
-    if (!body) return;
-    setText("");
-    setError(null);
-    const r = await api(`/api/conversations/${encodeURIComponent(c.id)}/messages`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text: body }),
-    });
-    if (!r.ok) setError(((await r.json()) as { error: string }).error);
+  async function send(m: Outgoing, onProgress: (p: number) => void): Promise<string | null> {
+    const url = `/api/conversations/${encodeURIComponent(c.id)}/messages`;
+    if (m.file) {
+      const form = new FormData();
+      form.set("text", m.text);
+      form.set("file", m.file, m.file.name);
+      if (m.voice) form.set("voice", "1");
+      if (m.duration) form.set("duration", String(m.duration));
+      if (m.width && m.height) {
+        form.set("width", String(m.width));
+        form.set("height", String(m.height));
+      }
+      return postForm(url, form, onProgress);
+    }
+    const r = await api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: m.text }) });
+    return r.ok ? null : ((await r.json().catch(() => ({}))) as { error?: string }).error ?? "Couldn't send.";
   }
+
+  const dropProps = {
+    onDragOver: (e: React.DragEvent) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      setDragging(true);
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+    },
+    onDrop: (e: React.DragEvent) => {
+      // Always handled here, so a dropped file never opens in the tab instead (which would leave the inbox).
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      setDragging(false);
+      const f = e.dataTransfer.files?.[0];
+      if (f) addFile.current?.(f);
+    },
+  };
 
   const outBubble = c.platform === "telegram" ? "bg-telegram text-white" : "bg-messenger text-white";
 
   return (
-    <>
+    // The whole chat (messages, header and message box) accepts a dropped file.
+    <div {...dropProps} className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center gap-3 border-b border-line bg-white px-4 py-3">
         <button onClick={onBack} className="-ml-1 rounded-lg p-1 text-muted hover:bg-paper md:hidden" aria-label="Back">
           <Icon d={paths.back} />
@@ -359,7 +416,8 @@ function ChatView({ conversation: c, messages, onBack }: { conversation: Convers
         </span>
       </header>
 
-      <div ref={scroller} className="scroll-thin flex-1 overflow-y-auto px-4 py-4 sm:px-8">
+      <div ref={scroller} className={`scroll-thin relative flex-1 overflow-y-auto px-4 py-4 sm:px-8 ${dragging ? "bg-messenger/5 ring-2 ring-messenger/40 ring-inset" : ""}`}>
+        {dragging && <div className="pointer-events-none sticky top-2 z-10 mx-auto w-fit rounded-full bg-white px-4 py-1.5 text-sm font-medium text-ink shadow">Drop to attach</div>}
         {!messages && <div className="py-10 text-center text-sm text-muted">Loading…</div>}
         {messages?.map((m, i) => {
           const prev = messages[i - 1];
@@ -378,16 +436,7 @@ function ChatView({ conversation: c, messages, onBack }: { conversation: Convers
                 <div className={`max-w-[78%] sm:max-w-[65%]`}>
                   {m.senderName && !out && (!prev || prev.senderName !== m.senderName || newDay) && <div className="mb-0.5 ml-3 text-[11px] font-medium text-muted">{m.senderName}</div>}
                   <div className={`rounded-2xl px-3.5 py-2 text-[14.5px] leading-snug shadow-sm ${out ? `${outBubble} rounded-br-md` : "rounded-bl-md bg-white"} ${m.status === "failed" ? "opacity-60" : ""}`}>
-                    {m.attachments?.map((a, k) =>
-                      a.kind === "image" && a.url ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <a key={k} href={a.url} target="_blank" rel="noreferrer"><img src={a.url} alt="" className="mb-1 max-h-72 rounded-lg" /></a>
-                      ) : (
-                        <div key={k} className={`text-[13px] ${out ? "text-white/90" : "text-ink/80"}`}>
-                          {a.url ? <a href={a.url} target="_blank" rel="noreferrer" className="underline">{a.label ?? "Attachment"}</a> : a.label}
-                        </div>
-                      ),
-                    )}
+                    {m.attachments?.map((a, k) => <AttachmentView key={k} a={a} out={out} />)}
                     {m.text && <p className="break-words whitespace-pre-wrap">{m.text}</p>}
                     <div className={`mt-0.5 flex items-center justify-end gap-1 text-[10.5px] ${out ? "text-white/70" : "text-muted"}`}>
                       {new Date(m.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
@@ -407,39 +456,7 @@ function ChatView({ conversation: c, messages, onBack }: { conversation: Convers
         })}
       </div>
 
-      <footer className="border-t border-line bg-white px-4 py-3">
-        {error && <div className="mb-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</div>}
-        <div className="flex items-end gap-2">
-          <div className="flex-1 rounded-2xl bg-paper px-4 py-2.5 focus-within:ring-2 focus-within:ring-messenger/25">
-            <textarea
-              ref={input}
-              rows={1}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void send();
-                }
-              }}
-              placeholder={`Reply via ${platformName(c.platform)}…`}
-              className="field-sizing-content max-h-40 w-full resize-none bg-transparent text-[14.5px] outline-none placeholder:text-muted"
-            />
-          </div>
-          <button
-            onClick={() => void send()}
-            disabled={!text.trim()}
-            aria-label="Send"
-            className={`grid size-11 shrink-0 place-items-center rounded-full text-white transition disabled:opacity-30 ${platformBg(c.platform)}`}
-          >
-            <Icon d={paths.send} className="size-5" />
-          </button>
-        </div>
-        <p className="mt-1.5 px-1 text-[11px] text-muted">
-          Enter to send · Shift+Enter for a new line
-          {c.platform === "messenger" && !c.demo && " · Messenger only allows replies within 24 h of the customer's last message"}
-        </p>
-      </footer>
-    </>
+      <Composer key={c.id} platform={c.platform} demo={c.demo} onSend={send} fileRef={addFile} />
+    </div>
   );
 }

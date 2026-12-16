@@ -10,6 +10,7 @@ import { seal, unseal } from "../secure";
 import { deleteConversation, deleteMeta, getConversation, getMeta, listConversations, putConversation, setMeta } from "../store";
 import type { Attachment, Conversation, PlatformStatus, TelegramLoginState } from "../types";
 import { cfg } from "../config";
+import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads";
 
 /*
  * Your own Telegram account (MTProto, via GramJS): sign in with a QR code or phone number,
@@ -28,6 +29,7 @@ export const telegramOwner = () => getMeta(OWNER_KEY) as string | undefined;
 // GramJS relies on instanceof checks, so two copies would break it.
 const nodeRequire = createRequire(path.join(process.cwd(), "package.json"));
 const { NewMessage } = nodeRequire("telegram/events") as typeof import("telegram/events");
+const { CustomFile } = nodeRequire("telegram/client/uploads") as typeof import("telegram/client/uploads");
 
 const apiId = () => Number(cfg("TELEGRAM_API_ID") || 0);
 const apiHash = () => cfg("TELEGRAM_API_HASH");
@@ -73,6 +75,11 @@ const RETRY = new Set(["PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PASSWORD_HASH_
 function errCode(err: unknown) {
   const e = err as { errorMessage?: string; message?: string };
   return e.errorMessage ?? e.message ?? String(err);
+}
+/** errCode, plus where it happened when it isn't a Telegram error (those have a code; anything else is a bug here). */
+function errWhere(err: unknown) {
+  if ((err as { errorMessage?: string })?.errorMessage) return errCode(err);
+  return `${errCode(err)}\n${(err as Error)?.stack?.split("\n").slice(1, 7).join("\n") ?? ""}`;
 }
 function friendly(err: unknown) {
   const code = errCode(err);
@@ -181,7 +188,7 @@ async function adopt(client: TelegramClient) {
   setMeta(ME_KEY, S.me);
   client.addEventHandler((e: NewMessageEvent) => void onNewMessage(e), new NewMessage({}));
   console.log("[telegram account] connected as", S.me);
-  await syncDialogs().catch((e) => console.error("[telegram account] dialog sync failed:", errCode(e)));
+  await syncDialogs().catch((e) => console.error("[telegram account] dialog sync failed:", errWhere(e)));
   void deepSync(); // older chats: photos, names and access keys
 }
 
@@ -290,16 +297,26 @@ function chatPhoto(entity: unknown): { id: string; dc: number } | null {
   return null;
 }
 
+/**
+ * Whether an entity's photo field can be believed. Unknown or forbidden chats can't, and neither can
+ * "min" entities (partial copies inside updates): Telegram says not to use their photo unless apply_min_photo is set.
+ */
+function photoTrusted(entity: unknown): boolean {
+  if (entity instanceof Api.Chat) return true;
+  if (entity instanceof Api.User) return !entity.min || Boolean(entity.applyMinPhoto);
+  if (entity instanceof Api.Channel) return !entity.min;
+  return false;
+}
+
 /** URL of a chat's photo. The photo id is part of it, so a new photo gets a new URL (and browsers can cache forever). */
 function photoUrl(peerId: string, entity: unknown): string | undefined {
-  const p = chatPhoto(entity);
+  const p = photoTrusted(entity) ? chatPhoto(entity) : null;
   return p ? `/api/telegram/avatar?peer=${encodeURIComponent(peerId)}&photo=${p.id}&dc=${p.dc}` : undefined;
 }
 
 /** Keeps a stored chat's photo in step with Telegram: adds, changes or clears it. */
 function fixAvatar(peerId: string, entity: unknown) {
-  // Only trust full entities; anything else (unknown, forbidden chats) keeps what we have.
-  if (!(entity instanceof Api.User || entity instanceof Api.Chat || entity instanceof Api.Channel)) return;
+  if (!photoTrusted(entity)) return; // keep what we have
   const conv = getConversation(`telegram:u${peerId}`);
   if (!conv) return;
   const url = photoUrl(peerId, entity);
@@ -309,16 +326,16 @@ function fixAvatar(peerId: string, entity: unknown) {
   publish({ type: "conversation", conversation: conv });
 }
 
-/** Downloads a chat's small (160×160) photo, or null when there is none. */
+/**
+ * Downloads a chat's small (160×160) photo, or null when Telegram has no bytes for it.
+ * Throws while the account isn't connected (e.g. just after a restart), so callers can retry later.
+ * No deadline here: the caller (lib/tg-avatars.ts) applies one to the whole lookup + download.
+ */
 export async function downloadChatPhoto(peerId: string, photoId: string, dcId: number): Promise<Buffer | null> {
   const client = S.client;
-  if (!client) return null;
+  if (!client?.connected) throw new Error("Telegram account not connected yet");
   const peer = await resolvePeer(peerId);
-  const data = await withTimeout(
-    client.downloadFile(new Api.InputPeerPhotoFileLocation({ peer, photoId: helpers.returnBigInt(photoId), big: false }), { dcId }),
-    20_000,
-    "Downloading a chat photo",
-  );
+  const data = await client.downloadFile(new Api.InputPeerPhotoFileLocation({ peer, photoId: helpers.returnBigInt(photoId), big: false }), { dcId });
   return Buffer.isBuffer(data) && data.length ? data : null;
 }
 
@@ -375,15 +392,39 @@ function entityInfo(e: unknown): { title: string; subtitle: string; group: boole
   return { title: "Telegram chat", subtitle: "", group: false };
 }
 
+export const telegramMediaUrl = (peerId: string, msgId: number | string) => `/api/telegram/media?peer=${encodeURIComponent(peerId)}&id=${msgId}`;
+
+/**
+ * Seconds of a voice message, audio or video. Read from the document's attributes:
+ * GramJS's own file.duration throws ("Right-hand side of 'instanceof' is not callable").
+ */
+function durationOf(msg: Api.Message): number | undefined {
+  const doc = msg.document;
+  if (!(doc instanceof Api.Document)) return undefined;
+  for (const attr of doc.attributes) {
+    if ((attr instanceof Api.DocumentAttributeAudio || attr instanceof Api.DocumentAttributeVideo) && attr.duration > 0) return attr.duration;
+  }
+  return undefined;
+}
+
 function attachmentsOf(msg: Api.Message, peerId: string): Attachment[] {
   const a: Attachment[] = [];
-  if (msg.photo) a.push({ kind: "image", url: `/api/telegram/media?peer=${encodeURIComponent(peerId)}&id=${msg.id}`, label: "📷 Photo" });
+  const url = telegramMediaUrl(peerId, msg.id);
+  const f = msg.file;
+  const meta = {
+    url,
+    name: (f?.name as string | undefined) || undefined,
+    mime: f?.mimeType || undefined,
+    size: f?.size != null ? Number(f.size) || undefined : undefined,
+    duration: durationOf(msg),
+  };
+  if (msg.photo) a.push({ kind: "image", url, label: "📷 Photo" });
   else if (msg.sticker) a.push({ kind: "sticker", label: `${(msg.file?.emoji as string | undefined) ?? ""} Sticker`.trim() });
-  else if (msg.voice) a.push({ kind: "audio", label: "🎤 Voice message" });
-  else if (msg.gif) a.push({ kind: "video", label: "GIF" });
-  else if (msg.video) a.push({ kind: "video", label: "🎬 Video" });
-  else if (msg.audio) a.push({ kind: "audio", label: "🎵 Audio" });
-  else if (msg.document) a.push({ kind: "file", label: `📎 ${msg.file?.name ?? "File"}` });
+  else if (msg.voice) a.push({ ...meta, kind: "audio", voice: true, label: "🎤 Voice message" });
+  else if (msg.gif) a.push({ ...meta, kind: "video", label: "GIF" });
+  else if (msg.video) a.push({ ...meta, kind: "video", label: `🎬 ${meta.name ?? "Video"}` });
+  else if (msg.audio) a.push({ ...meta, kind: "audio", label: `🎵 ${meta.name ?? "Audio"}` });
+  else if (msg.document) a.push({ ...meta, kind: "file", label: `📎 ${meta.name ?? "File"}` });
   else if (msg.geo && msg.geo instanceof Api.GeoPoint) a.push({ kind: "location", label: "📍 Location", url: `https://maps.google.com/?q=${msg.geo.lat},${msg.geo.long}` });
   else if (msg.contact) a.push({ kind: "other", label: `👤 ${msg.contact.firstName} ${msg.contact.phoneNumber}` });
   else if (msg.poll) a.push({ kind: "other", label: "📊 Poll" });
@@ -426,7 +467,7 @@ async function onNewMessage(e: NewMessageEvent) {
   try {
     await ingestMessage(e.message, { countUnread: true });
   } catch (err) {
-    console.error("[telegram account] message failed:", errCode(err));
+    console.error("[telegram account] message failed:", errWhere(err));
   }
 }
 
@@ -469,7 +510,8 @@ export async function loadHistory(conv: Conversation) {
 export async function sendTelegramUser(peerId: string, text: string) {
   const client = S.client;
   if (!client) throw new Error("Your Telegram account isn't connected. Sign in again in Settings.");
-  const m = await client.sendMessage(await resolvePeer(peerId), { message: text });
+  // parseMode false: send the text exactly as typed (GramJS would otherwise read it as markdown).
+  const m = await client.sendMessage(await resolvePeer(peerId), { message: text, parseMode: false });
   return `${peerId}:${m.id}`;
 }
 
@@ -480,13 +522,56 @@ export async function markReadTelegramUser(peerId: string) {
     .catch(() => {});
 }
 
-export async function downloadPhoto(peerId: string, id: number): Promise<Buffer | null> {
+/** Sends a photo, voice message or file from your account (as you). */
+export async function sendTelegramUserFile(peerId: string, f: OutgoingFile, caption: string) {
+  const client = S.client;
+  if (!client) throw new Error("Your Telegram account isn't connected. Sign in again in Settings.");
+  const kind = attachmentKind(f);
+  const seconds = Math.max(1, Math.round(f.duration ?? 0));
+  // GramJS can't read a file's length or size itself. Without them Telegram shows a 0:00, 1×1 player,
+  // so videos (MP4 only: what Telegram plays inline) and music go as media only when the browser could read them.
+  const playableVideo = kind === "video" && f.mime === "video/mp4" && f.duration && f.width && f.height;
+  const music = kind === "audio" && !f.voice && f.duration;
+  const attributes = f.voice
+    ? [new Api.DocumentAttributeAudio({ voice: true, duration: seconds })]
+    : playableVideo
+      ? [new Api.DocumentAttributeVideo({ duration: f.duration!, w: f.width!, h: f.height!, supportsStreaming: true })]
+      : music
+        ? [new Api.DocumentAttributeAudio({ duration: seconds, title: f.name.replace(/\.[^.]+$/, "") })]
+        : undefined;
+  const m = await client.sendFile(await resolvePeer(peerId), {
+    file: new CustomFile(f.name, f.data.length, "", f.data),
+    caption,
+    parseMode: false,
+    // Big images and GIFs as files: as photos they'd be flattened or refused (photo limit 10 MB).
+    forceDocument:
+      kind === "file" ||
+      f.mime === "image/gif" ||
+      (kind === "image" && f.data.length > 10 * 1024 * 1024) ||
+      (kind === "video" && !playableVideo) ||
+      (kind === "audio" && !f.voice && !music),
+    voiceNote: f.voice,
+    supportsStreaming: Boolean(playableVideo),
+    attributes,
+    workers: 2,
+  });
+  return `${peerId}:${m.id}`;
+}
+
+/** A message's photo, video, voice, audio or file (up to 50 MB), or null if it has none. */
+export async function downloadMessageMedia(peerId: string, id: number): Promise<{ data: Buffer; mime: string; name: string } | null | "too-large"> {
   const client = S.client;
   if (!client) return null;
   const [msg] = await client.getMessages(await resolvePeer(peerId), { ids: [id] });
-  if (!msg?.photo) return null;
+  if (!msg?.media || msg.sticker) return null;
+  if (!msg.photo && !msg.document) return null;
+  if (msg.file?.size != null && Number(msg.file.size) > MAX_UPLOAD_BYTES) return "too-large";
   const data = await client.downloadMedia(msg, {});
-  return Buffer.isBuffer(data) ? data : null;
+  if (!Buffer.isBuffer(data) || !data.length) return null;
+  if (msg.photo) return { data, mime: "image/jpeg", name: `photo-${id}.jpg` };
+  const mime = msg.file?.mimeType || "application/octet-stream";
+  const ext = mime.split("/")[1]?.split(";")[0]?.replace(/[^a-z0-9]/g, "") || "bin";
+  return { data, mime, name: (msg.file?.name as string | undefined) || `${msg.voice ? "voice" : "file"}-${id}.${ext}` };
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {

@@ -1,6 +1,7 @@
 import { ingest } from "../ingest";
 import { getMeta, setMeta } from "../store";
 import type { Attachment, PlatformStatus } from "../types";
+import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg } from "../config";
 
 /* Telegram Bot API adapter: https://core.telegram.org/bots/api */
@@ -79,6 +80,25 @@ export function handleTelegramUpdate(update: TgUpdate) {
 }
 
 /* ---------- outgoing ---------- */
+
+/** Sends a photo, voice message or file through the bot (Bot API limit: 50 MB). */
+export async function sendTelegramFile(chatId: string, f: OutgoingFile, caption: string) {
+  if (!telegramConfigured()) throw new Error("Telegram is not connected. Add TELEGRAM_BOT_TOKEN to .env.local");
+  if (f.data.length > 50 * 1024 * 1024) throw new Error("Telegram bots can send files up to 50 MB.");
+  const kind = attachmentKind(f);
+  // Photos over 10 MB or GIFs go as documents (sendPhoto would reject or flatten them).
+  const [method, field] =
+    f.voice ? ["sendVoice", "voice"] : kind === "image" && f.mime !== "image/gif" && f.data.length <= 10 * 1024 * 1024 ? ["sendPhoto", "photo"] : ["sendDocument", "document"];
+  const form = new FormData();
+  form.set("chat_id", chatId);
+  if (caption) form.set("caption", caption.slice(0, 1024));
+  if (f.voice && f.duration) form.set("duration", String(Math.round(f.duration)));
+  form.set(field, new Blob([new Uint8Array(f.data)], { type: f.mime }), f.name);
+  const res = await fetch(`https://api.telegram.org/bot${token()}/${method}`, { method: "POST", body: form });
+  const json = (await res.json()) as { ok: boolean; result: { message_id: number }; description?: string };
+  if (!json.ok) throw new Error(`Telegram ${method}: ${json.description ?? res.status}`);
+  return String(json.result.message_id);
+}
 
 export async function sendTelegram(chatId: string, text: string) {
   if (!telegramConfigured()) throw new Error("Telegram is not connected. Add TELEGRAM_BOT_TOKEN to .env.local");
