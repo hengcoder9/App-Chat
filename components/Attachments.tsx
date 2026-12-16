@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Attachment } from "@/lib/types";
 import { Icon, paths } from "./icons";
+import { useMediaViewer } from "./MediaViewer";
 
 export function formatBytes(n?: number) {
   if (!n) return "";
@@ -20,17 +21,28 @@ export function formatDuration(s?: number) {
 /** One attachment inside a message bubble: photo, playable voice/audio/video, or a downloadable file. */
 export function AttachmentView({ a, out }: { a: Attachment; out: boolean }) {
   const [broken, setBroken] = useState(false);
+  const viewer = useMediaViewer();
+  const inlineVideo = useRef<HTMLVideoElement>(null);
   const muted = out ? "text-white/80" : "text-muted";
 
   if (!a.url || broken) {
     return <div className={`text-[13px] ${out ? "text-white/90" : "text-ink/80"}`}>{a.label ?? "Attachment"}{broken && <span className={`ml-1 text-[11px] ${muted}`}>(couldn&apos;t load)</span>}</div>;
   }
 
+  const url = a.url;
+  // In a chat, photos and videos open the full-screen viewer; elsewhere they behave as before.
+  const view = viewer && url.startsWith("/") ? () => viewer(url) : null;
+
   if (a.kind === "image") {
-    return (
-      <a href={a.url} target="_blank" rel="noreferrer">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={a.url} alt={a.name ?? ""} loading="lazy" onError={() => setBroken(true)} className="mb-1 max-h-72 rounded-lg" />
+    // eslint-disable-next-line @next/next/no-img-element
+    const img = <img src={url} alt={a.name ?? ""} loading="lazy" onError={() => setBroken(true)} className="mb-1 max-h-72 rounded-lg transition duration-150 group-hover:brightness-95" />;
+    return view ? (
+      <button type="button" onClick={view} aria-label={`Open ${a.name ?? "photo"}`} className="group block cursor-zoom-in rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-messenger">
+        {img}
+      </button>
+    ) : (
+      <a href={url} target="_blank" rel="noreferrer">
+        {img}
       </a>
     );
   }
@@ -57,9 +69,10 @@ export function AttachmentView({ a, out }: { a: Attachment; out: boolean }) {
     // Small GIFs play by themselves. Everything else loads only when you press play:
     // each video is fetched in full from Telegram, so opening a chat mustn't start them all.
     const gif = a.label === "GIF" && (!a.size || a.size <= 4 * 1024 * 1024);
-    return (
+    const player = (
       <video
-        src={a.url}
+        ref={inlineVideo}
+        src={url}
         controls={!gif}
         autoPlay={gif}
         loop={gif}
@@ -67,8 +80,31 @@ export function AttachmentView({ a, out }: { a: Attachment; out: boolean }) {
         playsInline
         preload={gif ? "auto" : "none"}
         onError={() => setBroken(true)}
-        className="mb-1 max-h-72 max-w-full rounded-lg bg-black/5"
+        onClick={gif && view ? view : undefined}
+        className={`mb-1 max-h-72 max-w-full rounded-lg bg-black/5 ${gif && view ? "cursor-zoom-in" : ""}`}
       />
+    );
+    if (!view || gif) return player;
+    // A video keeps its own player here, plus a button to watch it full screen in the viewer.
+    return (
+      <div className="group relative">
+        {player}
+        <button
+          type="button"
+          // The viewer plays its own copy: stop this one, so they don't play over each other.
+          onClick={() => {
+            inlineVideo.current?.pause();
+            view();
+          }}
+          aria-label="Open full screen"
+          title="Open full screen"
+          className="absolute top-2 right-2 grid size-8 place-items-center rounded-full bg-black/55 text-white opacity-90 backdrop-blur-sm transition hover:bg-black/70 focus-visible:outline-2 focus-visible:outline-white sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+        >
+          <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+          </svg>
+        </button>
+      </div>
     );
   }
 

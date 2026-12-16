@@ -27,5 +27,6 @@ export const config = {
   // /api/updates and /api/status are polled by every open inbox; they check the session themselves
   // (requireUser), so skipping the proxy there halves those serverless calls.
   // /api/uploads (Blob upload tokens) stays behind the cookie: only the signed-in browser calls it.
-  matcher: ["/((?!login|api/auth/|api/webhooks/|api/updates|api/status|_next/static|_next/image|favicon.ico|.*\\.(?:png|jpg|jpeg|gif|svg|webp|ico)$).*)"],
+  // manifest.webmanifest: browsers fetch it without cookies, so a redirect would break "Add to Home Screen".
+  matcher: ["/((?!login|api/auth/|api/webhooks/|api/updates|api/status|_next/static|_next/image|favicon.ico|manifest.webmanifest|.*\\.(?:png|jpg|jpeg|gif|svg|webp|ico)$).*)"],
 };

@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { getCurrentUser, needsSetup } from "@/lib/auth";
 import { deployEnvMessage, missingDeployEnv, onVercel } from "@/lib/deploy-env";
 import LoginForm from "@/components/LoginForm";
+import { Logo } from "@/components/Logo";
 
 export const dynamic = "force-dynamic";
 
@@ -39,6 +40,7 @@ function SetupProblem({ message }: { message: string }) {
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">
       <div role="alert" className="w-full max-w-md rounded-2xl border border-line bg-white p-5 shadow-sm">
+        <Logo className="mb-3 size-10" />
         <h1 className="text-lg font-bold tracking-tight">Chating isn&apos;t ready yet</h1>
         <p className="mt-2 text-sm text-muted">{message}</p>
       </div>

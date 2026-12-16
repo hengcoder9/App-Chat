@@ -10,6 +10,8 @@ import { AttachmentView } from "./Attachments";
 import { Composer, type Outgoing } from "./Composer";
 import { useBlockFileDrop } from "./useBlockFileDrop";
 import MessageText from "./MessageText";
+import { MediaViewerProvider, useMediaItems } from "./MediaViewer";
+import { Logo } from "./Logo";
 
 type Filter = "all" | Platform;
 
@@ -585,9 +587,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     <div className="flex h-dvh overflow-hidden">
       {/* Rail */}
       <nav className="hidden w-[72px] shrink-0 flex-col items-center gap-2 border-r border-line bg-white py-4 sm:flex">
-        <div className="mb-3 grid size-10 place-items-center rounded-xl bg-ink text-white">
-          <Icon d={paths.inbox} className="size-5" />
-        </div>
+        <Logo className="mb-3 size-10 shrink-0" />
         <RailButton active={filter === "all"} onClick={() => setFilter("all")} label="All chats" badge={unreadBy.all}>
           <Icon d={paths.inbox} />
         </RailButton>
@@ -872,9 +872,13 @@ function ChatView({
   };
 
   const outBubble = c.platform === "telegram" ? "bg-telegram text-white" : "bg-messenger text-white";
+  // The chat's photos and videos, for the full-screen viewer (opened from a photo or a video's expand button).
+  const senderOf = useCallback((m: Message) => (m.direction === "out" ? "You" : m.senderName || c.title), [c.title]);
+  const media = useMediaItems(messages, senderOf);
 
   return (
-    // The whole chat (messages, header and message box) accepts a dropped file.
+    <MediaViewerProvider items={media}>
+    {/* The whole chat (messages, header and message box) accepts a dropped file. */}
     <div {...dropProps} className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center gap-2.5 border-b border-line bg-white px-2 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
         <button onClick={onBack} className="grid size-10 shrink-0 place-items-center rounded-lg text-muted hover:bg-paper md:hidden" aria-label="Back">
@@ -951,5 +955,6 @@ function ChatView({
 
       <Composer key={c.id} platform={c.platform} demo={c.demo} onSend={onSend} fileRef={addFile} />
     </div>
+    </MediaViewerProvider>
   );
 }

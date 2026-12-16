@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { PlatformIcon } from "./icons";
+import { Logo } from "./Logo";
 
 export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"; needsCode: boolean }) {
   const setup = mode === "setup";
@@ -35,10 +35,7 @@ export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"
     <main className="grid min-h-dvh place-items-center px-4 py-10">
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="flex -space-x-2">
-            <span className="grid size-12 place-items-center rounded-2xl bg-messenger text-white shadow-lg ring-4 ring-paper"><PlatformIcon platform="messenger" className="size-6" /></span>
-            <span className="grid size-12 place-items-center rounded-2xl bg-telegram text-white shadow-lg ring-4 ring-paper"><PlatformIcon platform="telegram" className="size-6" /></span>
-          </div>
+          <Logo className="size-16 drop-shadow-lg" />
           <h1 className="mt-4 text-2xl font-bold tracking-tight">{setup ? "Create your account" : "Sign in to Chating"}</h1>
           <p className="mt-1 text-sm text-muted">
             {setup ? "This is the first run. The account you create here owns this inbox." : "Your Messenger and Telegram chats in one place."}
