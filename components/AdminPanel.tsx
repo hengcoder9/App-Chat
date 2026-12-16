@@ -65,7 +65,7 @@ const GROUPS: { id: Setting["group"]; title: string; desc: string; icon: React.R
 const input = "w-full rounded-lg border border-line bg-white px-3 py-2 text-sm outline-none transition focus:border-messenger focus:ring-4 focus:ring-messenger/10";
 
 export default function AdminPanel({ me }: { me: SessionUser }) {
-  const [tab, setTab] = useState<"apps" | "users">("apps");
+  const [tab, setTab] = useState<"apps" | "users" | "data">("apps");
   useBlockFileDrop();
   return (
     <div className="min-h-dvh">
@@ -76,12 +76,12 @@ export default function AdminPanel({ me }: { me: SessionUser }) {
           <span className="hidden text-xs text-muted sm:block">Signed in as {me.email}</span>
         </div>
         <nav className="mx-auto flex max-w-4xl gap-1 px-4">
-          {([["apps", "API apps"], ["users", "Users"]] as const).map(([id, label]) => (
+          {([["apps", "API apps"], ["users", "Users"], ["data", "Data"]] as const).map(([id, label]) => (
             <button key={id} onClick={() => setTab(id)} className={`border-b-2 px-3 py-2 text-sm font-medium transition ${tab === id ? "border-ink text-ink" : "border-transparent text-muted hover:text-ink"}`}>{label}</button>
           ))}
         </nav>
       </header>
-      <main className="mx-auto max-w-4xl px-4 pt-6 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)]">{tab === "apps" ? <ApiApps /> : <Users />}</main>
+      <main className="mx-auto max-w-4xl px-4 pt-6 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)]">{tab === "apps" ? <ApiApps /> : tab === "users" ? <Users /> : <DataTab />}</main>
     </div>
   );
 }
@@ -329,6 +329,107 @@ function Users() {
 }
 
 /** "Loading…", or why the list couldn't load with a way to try again. */
+/* ---------------- Data ---------------- */
+
+interface DataInfo {
+  chats: number;
+  messages: number;
+  files: { files: number; bytes: number };
+  statsSince: number | null;
+}
+
+const mb = (bytes: number) => (bytes < 1e6 ? `${Math.max(0, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`);
+
+/** What's stored, and actions that clear it. Each one asks for a second click before it runs. */
+function DataTab() {
+  const [info, setInfo] = useState<DataInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  async function load() {
+    setError(null);
+    const { ok, j } = await callJson("/api/admin/data", { cache: "no-store" });
+    if (ok) setInfo(j as unknown as DataInfo);
+    else setError(j.error ?? "Couldn't load the data summary.");
+  }
+  useEffect(() => {
+    void load();
+  }, []);
+
+  async function run(action: string) {
+    setConfirm(null);
+    setBusy(action);
+    setMsg(null);
+    try {
+      const { ok, j } = await callJson("/api/admin/data", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) });
+      setMsg({ ok, text: String(j.message ?? j.error ?? (ok ? "Done." : "That didn't work.")) });
+      await load();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const actions: { id: string; title: string; what: React.ReactNode; button: string; danger: boolean; confirmText: string }[] = [
+    {
+      id: "chats",
+      title: "Chats and messages",
+      what: <>{info ? <><b>{info.chats}</b> chats, <b>{info.messages}</b> messages stored.</> : "…"} Telegram fetches your recent chats again within a minute (older history loads when you open a chat). Messenger brings back each Page&rsquo;s 25 most recent conversations; older Messenger and bot history is gone.</>,
+      button: "Clear chats and messages",
+      danger: true,
+      confirmText: "Delete every stored chat and message? This can't be undone.",
+    },
+    {
+      id: "media",
+      title: "Stored photos and files",
+      what: <>{info ? <><b>{info.files.files}</b> files, <b>{mb(info.files.bytes)}</b>.</> : "…"} Chat photos and Telegram photos, videos and voice notes download again when they&rsquo;re shown. Files you sent from here can&rsquo;t be opened any more.</>,
+      button: "Clear stored files",
+      danger: true,
+      confirmText: "Delete every stored photo and file? Files you sent can't be recovered.",
+    },
+    {
+      id: info?.statsSince ? "stats-all" : "stats",
+      title: "Dashboard numbers",
+      what: info?.statsSince ? <>Counting from <b>{new Date(info.statsSince).toLocaleString()}</b>. Messages before that are kept but not counted.</> : <>Start the dashboard&rsquo;s numbers fresh from now. Nothing is deleted: older messages just stop counting.</>,
+      button: info?.statsSince ? "Count all messages again" : "Reset dashboard numbers",
+      danger: false,
+      confirmText: info?.statsSince ? "Count all stored messages on the dashboard again?" : "Start counting the dashboard from now?",
+    },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-muted">
+        Your account, other users, connected Telegram and Facebook logins and API keys are never removed here.
+      </p>
+      {!info && <LoadState error={error} onRetry={() => void load()} />}
+      {msg && <p className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>{msg.text}</p>}
+      {actions.map((a) => (
+        <section key={a.id} className="rounded-2xl border border-line bg-white p-5 shadow-sm">
+          <h2 className="font-semibold">{a.title}</h2>
+          <p className="mt-1 text-sm text-muted">{a.what}</p>
+          {confirm === a.id ? (
+            <div className={`mt-3 flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-sm ${a.danger ? "bg-rose-50 text-rose-800" : "bg-paper"}`}>
+              <span className="flex-1">{a.confirmText}</span>
+              <button onClick={() => void run(a.id)} className={`rounded-lg px-3 py-1.5 font-semibold text-white ${a.danger ? "bg-rose-600 hover:bg-rose-700" : "bg-ink"}`}>Yes, {a.danger ? "delete" : "do it"}</button>
+              <button onClick={() => setConfirm(null)} className="rounded-lg px-3 py-1.5 font-medium text-ink/70 hover:bg-white">Cancel</button>
+            </div>
+          ) : (
+            <button
+              disabled={!info || !!busy}
+              onClick={() => setConfirm(a.id)}
+              className={`mt-3 rounded-lg border px-3 py-1.5 text-sm font-medium disabled:opacity-40 ${a.danger ? "border-rose-200 text-rose-600 hover:bg-rose-50" : "border-line hover:bg-paper"}`}
+            >
+              {busy === a.id ? "Working…" : a.button}
+            </button>
+          )}
+        </section>
+      ))}
+    </div>
+  );
+}
+
 function LoadState({ error, onRetry }: { error: string | null; onRetry: () => void }) {
   if (!error) return <p className="text-sm text-muted">Loading…</p>;
   return (

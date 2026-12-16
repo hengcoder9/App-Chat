@@ -116,6 +116,8 @@ export interface TelegramAccount {
   ownerId?: string;
   lastSync?: number;
   syncError?: string;
+  /** New messages arrive over a connection kept open while inboxes are looked at (one machine only, never on Vercel). */
+  live?: boolean;
 }
 
 export interface FacebookPage {
@@ -157,10 +159,15 @@ export interface AppStatus {
    * Your own Telegram accounts. The top-level fields sum them up (connected if any is; ownerId of the first);
    * `accounts` has each one. ownerId: app user who connected it (missing on older connections).
    */
-  telegramUser: PlatformStatus & { available: boolean; login: TelegramLoginState; ownerId?: string; accounts: TelegramAccount[] };
+  telegramUser: PlatformStatus & { available: boolean; login: TelegramLoginState; ownerId?: string; accounts: TelegramAccount[]; live?: boolean };
   messenger: PlatformStatus & { oauthAvailable: boolean; pages: FacebookPageInfo[]; setup: MessengerSetup };
   demo: boolean;
   publicUrl?: string;
+  /**
+   * How inboxes should ask for changes: "wait" (GET /api/updates?wait=1 is held until the next change,
+   * one machine only) or "poll" (it answers at once: ask again every few seconds, as on Vercel).
+   */
+  updates?: "wait" | "poll";
 }
 
 export interface User {

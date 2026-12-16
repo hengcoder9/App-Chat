@@ -207,8 +207,8 @@ export async function disconnectPage(pageId: string) {
   await publish({ type: "reset" });
 }
 
-/** Imports the Page's 25 most recent Messenger conversations (last 20 messages each). */
-async function importConversations(pageId: string) {
+/** Imports the Page's 25 most recent Messenger conversations (last 20 messages each). Also used after Admin → Data clears chats. */
+export async function importConversations(pageId: string) {
   const token = await tokenFor(pageId);
   type Msg = { id: string; message?: string; created_time: string; from?: { id: string; name?: string }; attachments?: { data: GraphAttachment[] }; sticker?: string };
   const res = await gget<{ data: { participants?: { data: { id: string; name?: string }[] }; messages?: { data: Msg[] } }[] }>(`${pageId}/conversations`, {

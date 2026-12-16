@@ -126,10 +126,21 @@ const UNCONFIRMED_FILE = "The server didn't confirm the file. Check the chat bef
 /**
  * How often open inboxes ask for changes: often while looked at, rarely in a background tab.
  * Every poll is a serverless call (and may trigger a Telegram sync), so not more often than needed.
+ * Where the server can hold an answer until something changes (status.updates "wait", one machine),
+ * a tab someone is looking at asks again right after each answer instead (WAIT_GAP_MS apart).
  */
 const POLL_VISIBLE_MS = 5000;
 const POLL_HIDDEN_MS = 60_000;
 const POLL_MAX_MS = 60_000;
+const WAIT_GAP_MS = 300;
+/** A held request answered empty sooner than this wasn't really held (e.g. a proxy): wait the normal interval. */
+const WAIT_MIN_MS = 1000;
+/**
+ * An updates request with no answer by then is given up (the server holds one for 25 s at most): a connection
+ * that died quietly (network switch, sleep) would otherwise hang until the browser's own timeout.
+ */
+const HELD_TIMEOUT_MS = 35_000;
+const PLAIN_TIMEOUT_MS = 20_000;
 /** Bigger files go up to Blob storage in parts (faster, and a failed part is retried on its own). */
 const MULTIPART_BYTES = 10 * 1024 * 1024;
 
@@ -201,6 +212,8 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   activeRef.current = activeId;
   /** A "reset" event asked for a full reload; the poll loop does it (and retries it if it fails). */
   const needsReloadRef = useRef(false);
+  /** The server holds /api/updates?wait=1 until something changes (from /api/status). */
+  const waitRef = useRef(false);
   useBlockFileDrop();
 
   const loadConversations = useCallback(async () => {
@@ -212,6 +225,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
 
   const loadStatus = useCallback(async () => {
     const s = (await api("/api/status").then((r) => r.json())) as Status;
+    waitRef.current = s.updates === "wait";
     setStatus(s);
     return s;
   }, []);
@@ -326,7 +340,8 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     };
   }, [filter, tgUserConnected]);
 
-  // Live updates: ask the server what changed every few seconds (one request at a time).
+  // Live updates: ask the server what changed every few seconds, or right after each answer where the
+  // server holds the answer until something changes (one request at a time).
   useEffect(() => {
     let stopped = false;
     let running = false;
@@ -334,16 +349,51 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     let failures = 0;
     let cursor: number | null = null;
     let listLoaded = false;
+    /**
+     * The last answer was a held request that came back at once with nothing (or with "reset", e.g. two
+     * server processes answering in turn): don't ask again right away.
+     */
+    let quickEmpty = false;
+    /** The updates request in flight (so it can be ended early), and whether it is a held one. */
+    let current: { abort: AbortController; wait: boolean } | undefined;
+    /** We ended the request in flight ourselves: not a failure. */
+    let cutShort = false;
+    /** Asked to poll again as soon as the one running finishes. */
+    let again = false;
+    /** When the tab was looked at again (or the network came back): the first failure just after is the old connection's. */
+    let wokeAt = 0;
 
     const fetchUpdates = async (since: number | null): Promise<Updates> => {
       const q = new URLSearchParams();
       if (since !== null) q.set("since", String(since));
-      // Lets the server skip background work (the Telegram sync) for tabs nobody is looking at.
-      if (document.visibilityState === "visible") q.set("visible", "1");
+      const visible = document.visibilityState === "visible";
+      // Lets the server skip background work (the Telegram sync, its live connection) for tabs nobody is looking at.
+      if (visible) q.set("visible", "1");
+      // Background tabs keep their slow, quick-answer polls.
+      const wait = visible && waitRef.current && since !== null;
+      if (wait) q.set("wait", "1");
       const qs = q.toString();
-      const r = await api(`/api/updates${qs ? `?${qs}` : ""}`, { cache: "no-store" });
-      if (!r.ok) throw new Error(`Updates failed (${r.status})`);
-      return (await r.json()) as Updates;
+      const started = Date.now();
+      const c = { abort: new AbortController(), wait };
+      current = c;
+      const timeout = setTimeout(() => c.abort.abort(), wait ? HELD_TIMEOUT_MS : PLAIN_TIMEOUT_MS);
+      try {
+        const r = await api(`/api/updates${qs ? `?${qs}` : ""}`, { cache: "no-store", signal: c.abort.signal });
+        if (!r.ok) throw new Error(`Updates failed (${r.status})`);
+        const u = (await r.json()) as Updates;
+        quickEmpty = wait && (Boolean(u.reset) || (!u.events?.length && Date.now() - started < WAIT_MIN_MS));
+        return u;
+      } finally {
+        clearTimeout(timeout);
+        if (current === c) current = undefined;
+      }
+    };
+
+    /** Ends the request in flight now (it isn't counted as a failure). */
+    const cut = () => {
+      if (!current) return;
+      cutShort = true;
+      current.abort.abort();
     };
 
     /** A full reload asked for by a "reset" event; the flag stays set until it succeeds. */
@@ -355,8 +405,11 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
 
     function schedule() {
       clearTimeout(timer);
-      const base = document.visibilityState === "visible" ? POLL_VISIBLE_MS : POLL_HIDDEN_MS;
-      const delay = failures ? Math.min(POLL_MAX_MS, base * 2 ** Math.min(failures, 5)) : base;
+      const visible = document.visibilityState === "visible";
+      const base = visible ? POLL_VISIBLE_MS : POLL_HIDDEN_MS;
+      // Held requests: the next one goes out right away (the answer already waited for a change).
+      const next = visible && waitRef.current && cursor !== null && !quickEmpty ? WAIT_GAP_MS : base;
+      const delay = failures ? Math.min(POLL_MAX_MS, base * 2 ** Math.min(failures, 5)) : next;
       timer = setTimeout(() => void poll(), delay);
     }
 
@@ -386,21 +439,46 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
         failures = 0;
         if (!stopped) setLive(true);
       } catch {
-        failures++;
+        quickEmpty = false;
         if (stopped) return;
+        // Ended by us (tab hidden, or a fresh one asked for), or the old connection failing right after the
+        // tab came back: ask again instead of showing Offline and backing off.
+        if (cutShort || (!failures && Date.now() - wokeAt < 3000)) {
+          wokeAt = 0;
+          if (document.visibilityState === "visible") again = true;
+          return;
+        }
+        failures++;
         setLive(false);
         checkSession();
         // Show the chats even while updates can't be fetched.
         if (!listLoaded) await loadConversations().then(() => (listLoaded = true), () => {});
       } finally {
         running = false;
-        if (!stopped) schedule();
+        cutShort = false;
+        if (!stopped) {
+          if (again) {
+            again = false;
+            clearTimeout(timer);
+            timer = setTimeout(() => void poll(), 0);
+          } else schedule();
+        }
       }
     }
 
-    // Back on the tab (or the network): catch up now instead of at the next slow tick.
+    // Back on the tab (or the network): catch up now instead of at the next slow tick. A request still
+    // in flight may be on a connection that died meanwhile, so it is replaced by a fresh one.
     const wake = () => {
-      if (document.visibilityState === "visible") void poll();
+      if (document.visibilityState !== "visible") {
+        // A held request is no use to a hidden tab (it keeps a connection busy); its slow polls take over.
+        if (current?.wait) cut();
+        return;
+      }
+      wokeAt = Date.now();
+      if (running) {
+        again = true;
+        cut();
+      } else void poll();
     };
     void poll();
     document.addEventListener("visibilitychange", wake);
@@ -408,6 +486,8 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     return () => {
       stopped = true;
       clearTimeout(timer);
+      // Ends a held request when the inbox closes, so it doesn't keep a connection busy.
+      current?.abort.abort();
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("online", wake);
     };

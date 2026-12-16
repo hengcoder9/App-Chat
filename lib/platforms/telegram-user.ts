@@ -3,12 +3,14 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import QRCode from "qrcode";
 import { Api, TelegramClient, errors, helpers, password as srp, sessions, utils } from "telegram";
+import type { NewMessageEvent } from "telegram/events";
 import type { LogLevel } from "telegram/extensions/Logger";
 import { cfg, loadSettings } from "../config";
 import { publish } from "../events";
 import { ingest } from "../ingest";
 import { LeaseBusyError, tryWithLease, withLease } from "../lock";
 import { seal, unseal } from "../secure";
+import { onShutdown, shuttingDown } from "../shutdown";
 import {
   deleteConversation,
   deleteMeta,
@@ -44,6 +46,8 @@ import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads"
  *   "telegram"): Telegram kills a session it sees used from two places at once (AUTH_KEY_DUPLICATED).
  *   The lease is released only after every connection of the client is closed.
  * - New messages are fetched by syncTelegram, which open inboxes trigger while they poll for updates.
+ * - On one machine (not Vercel) the connection is also kept open while inboxes are looked at ("live",
+ *   see touchTelegramLive): new messages then arrive within a second, and the sync runs less often.
  * - Sign-in keeps its progress in the shared store, so each step can run on a different instance.
  * - Several accounts can be signed in (lib/tg-accounts.ts). Each has its own session, lease, sync state
  *   and chats; everything below takes the account id ("main" for the first one).
@@ -56,6 +60,8 @@ import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads"
  */
 
 const SYNC_EVERY = 20_000;
+/** While live updates are on, the sync is only a safety net (unread counts, folders, photos, anything missed). */
+const LIVE_SYNC_EVERY = 60_000;
 
 /** Every account that may be signed in: "main" and the ones added after it. */
 export async function listAccounts(): Promise<string[]> {
@@ -100,6 +106,8 @@ export const telegramOwner = async (acct: string) => (await getMeta(tgKeys(acct)
 // GramJS relies on instanceof checks, so two copies would break it.
 const nodeRequire = createRequire(path.join(process.cwd(), "package.json"));
 const { CustomFile } = nodeRequire("telegram/client/uploads") as typeof import("telegram/client/uploads");
+const { NewMessage, Raw } = nodeRequire("telegram/events") as typeof import("telegram/events");
+const { UpdateConnectionState } = nodeRequire("telegram/network") as typeof import("telegram/network");
 
 const apiId = () => Number(cfg("TELEGRAM_API_ID") || 0);
 const apiHash = () => cfg("TELEGRAM_API_HASH");
@@ -119,7 +127,27 @@ function newClient(session = "") {
     appVersion: "1.0",
   });
   client.setLogLevel("error" as LogLevel);
+  capEntityRows(client);
   return guardClient(client);
+}
+
+/** Entity rows the session keeps before starting over (see capEntityRows). */
+const MAX_ENTITY_ROWS = 5_000;
+
+/**
+ * GramJS's memory session adds a row (a new array, never de-duplicated) for every user and chat in every
+ * request result and pushed update. A live connection lasts hours, so the rows would grow without limit.
+ * Nothing here reads them for long (peers are saved in the store, and _entityCache is keyed by id), so
+ * past the cap they start over.
+ */
+function capEntityRows(client: TelegramClient) {
+  const s = client.session as unknown as { _entities?: Set<unknown>; processEntities?: (tlo: unknown) => void };
+  const processEntities = s.processEntities?.bind(s);
+  if (!processEntities || !(s._entities instanceof Set)) return;
+  s.processEntities = (tlo) => {
+    if (s._entities && s._entities.size > MAX_ENTITY_ROWS) s._entities.clear();
+    processEntities(tlo);
+  };
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -380,11 +408,18 @@ const G = globalThis as unknown as {
   __tgClosingBy?: Record<string, Promise<void> | undefined>;
   __tgSyncingBy?: Record<string, boolean | undefined>;
   __tgSyncTriedBy?: Record<string, number | undefined>;
+  /** Live updates (one machine only): each account's holder, when a failed one may be retried, the last visible poll. */
+  __tgLiveBy?: Record<string, Live | undefined>;
+  __tgLiveRetryBy?: Record<string, number | undefined>;
+  __tgLiveTouchedAt?: number;
+  __tgLiveArmedAt?: number;
 };
 const sharedBy = (G.__tgSharedBy ??= {});
 const closingBy = (G.__tgClosingBy ??= {});
 const syncingBy = (G.__tgSyncingBy ??= {});
 const syncTriedBy = (G.__tgSyncTriedBy ??= {});
+const liveBy = (G.__tgLiveBy ??= {});
+const liveRetryBy = (G.__tgLiveRetryBy ??= {});
 
 /** Waits up to waitMs for an account's lease; throws LeaseBusyError if another instance keeps it. */
 async function takeLease(lease: string, owner: string, waitMs: number) {
@@ -434,6 +469,9 @@ function openShared(acct: string, waitMs: number): Shared {
       close();
     };
     const renew = setInterval(() => {
+      // The process was stalled (paused, swapped out) past the lease time: another instance may have
+      // taken it meanwhile, so stop using the key even if the lease happens to be free again.
+      if (Date.now() - renewedAt >= LEASE_TTL) return lose("not renewed in time");
       tryLease(K.lease, owner, LEASE_TTL).then(
         (ok) => {
           if (ok) renewedAt = Date.now();
@@ -489,6 +527,8 @@ async function withTelegram<T>(
   for (;;) {
     let s = sharedBy[acct];
     if (!s) {
+      // Stopping: the connections are being closed and their leases released; don't open another.
+      if (shuttingDown()) throw new Error("The server is restarting. Try again in a moment.");
       s = sharedBy[acct] = openShared(acct, Math.max(0, deadline - Date.now()));
       closingBy[acct] = s.closed;
     }
@@ -531,6 +571,8 @@ type Known = Record<string, string | number>;
 
 /** Saves a chat's access key. `known`: the saved keys, already loaded (a sync passes them to save lookups). */
 async function rememberPeer(acct: string, peerId: string, e: unknown, known?: Known) {
+  // A "min" copy (inside an update) carries an access hash that only works in that update: keep the saved one.
+  if ((e as { min?: boolean } | undefined)?.min) return;
   const PEER = tgKeys(acct).peer;
   let v: string | undefined;
   if (e instanceof Api.User && e.accessHash) v = `user:${e.id}:${e.accessHash}`;
@@ -840,8 +882,16 @@ function attachmentsOf(acct: string, msg: Api.Message, peerId: string): Attachme
   return a;
 }
 
-/** Stores one message (a duplicate is dropped by ingest). Returns ingest's result: null when nothing was added. */
-async function ingestMessage(acct: string, msg: Api.Message, opts: { chat?: unknown; known?: Known }) {
+/**
+ * Stores one message (a duplicate is dropped by ingest). Returns ingest's result: null when nothing was added.
+ * `countUnread`: count it as unread (live messages); otherwise the caller sets Telegram's own count.
+ * `senderOf`: finds a group message's sender instead of GramJS's msg.getSender() (live messages: see liveSender).
+ */
+async function ingestMessage(
+  acct: string,
+  msg: Api.Message,
+  opts: { chat?: unknown; known?: Known; countUnread?: boolean; senderOf?: () => Promise<unknown> },
+) {
   if (!(msg instanceof Api.Message)) return null; // skip service messages (joins, pins…)
   const peerId = utils.getPeerId(msg.peerId);
   const chat = opts.chat ?? (await msg.getChat().catch(() => undefined));
@@ -849,7 +899,7 @@ async function ingestMessage(acct: string, msg: Api.Message, opts: { chat?: unkn
   const info = entityInfo(chat);
   let senderName: string | undefined;
   if (info.group && !msg.out) {
-    const sender = await msg.getSender().catch(() => undefined);
+    const sender = await (opts.senderOf ?? (() => msg.getSender()))().catch(() => undefined);
     senderName = sender ? entityInfo(sender).title : undefined;
   }
   return await ingest({
@@ -867,8 +917,9 @@ async function ingestMessage(acct: string, msg: Api.Message, opts: { chat?: unkn
     text: msg.message ?? "",
     attachments: attachmentsOf(acct, msg, peerId),
     at: msg.date * 1000,
-    // Unread counts come from Telegram itself (the dialog's count), set by the caller.
-    countUnread: false,
+    // Unread counts come from Telegram itself (the dialog's count), set by the caller. A live message
+    // counts at once; the next sync puts Telegram's own count back.
+    countUnread: opts.countUnread ?? false,
   });
 }
 
@@ -1074,14 +1125,14 @@ export async function syncTelegram(): Promise<void> {
 async function syncAccount(acct: string): Promise<void> {
   const K = tgKeys(acct);
   // Every inbox poll and chat photo asks; check the shared store at most every few seconds per instance.
-  if (syncingBy[acct] || Date.now() - (syncTriedBy[acct] ?? 0) < 3_000) return;
+  if (syncingBy[acct] || shuttingDown() || Date.now() - (syncTriedBy[acct] ?? 0) < 3_000) return;
   syncingBy[acct] = true;
   syncTriedBy[acct] = Date.now();
   try {
     const flood = await kvGet<number>(K.flood);
     if (flood && flood > Date.now()) return;
     // Atomic, so only one instance per interval gets past here.
-    if ((await kvIncr(K.syncMark, SYNC_EVERY)) !== 1) return;
+    if ((await kvIncr(K.syncMark, liveBy[acct]?.active ? LIVE_SYNC_EVERY : SYNC_EVERY)) !== 1) return;
     const sealed = await withTelegram(
       acct,
       async (client, ctx) => {
@@ -1102,6 +1153,404 @@ async function syncAccount(acct: string): Promise<void> {
     syncingBy[acct] = false;
   }
 }
+
+/* ---------- live updates (one machine only) ---------- */
+
+/*
+ * While an inbox is looked at, each signed-in account keeps its connection open and Telegram pushes new
+ * messages to it (incoming ones, and the ones you send from your phone). Never on Vercel: instances there
+ * are short-lived, so the sync alone brings new messages.
+ * - The holder is one more user of the shared connection (withTelegram), so sends, media and the sync reuse
+ *   it, and the lease rules don't change: once the holder lets go and nobody else uses the connection, it
+ *   closes and the lease is released.
+ * - Every visible inbox poll re-arms it (touchTelegramLive); it lets go LIVE_IDLE_MS after the last one.
+ * - If a hold ends badly (lease lost or busy, connection failed), polls don't start another for LIVE_RETRY_MS.
+ * - A live message is stored exactly like the sync stores it (ingestMessage; ingest drops duplicates by
+ *   message id, so the sync fetching it too is harmless).
+ * - The stored "top" (newest imported message id per chat) is moved up only when nothing in between can have
+ *   been missed (see Live.chains), so the sync never skips a message the live connection didn't store.
+ */
+
+/** Released this long after the last visible inbox poll. */
+const LIVE_IDLE_MS = 3 * 60_000;
+/** After a hold that ended badly, polls don't start another before this. */
+const LIVE_RETRY_MS = 30_000;
+/** A hold ends after this anyway; the next poll opens a fresh one. */
+const LIVE_MAX_MS = 12 * 3600_000;
+/** A connection that stays down this long (GramJS gave up reconnecting) ends the hold. */
+const LIVE_DOWN_MS = 30_000;
+/** Each live message gets this long (finding its chat, storing it); then the next one goes ahead. */
+const LIVE_MSG_MS = 30_000;
+/** Messages waiting to be stored; past this they're left to the sync. */
+const LIVE_QUEUE_MAX = 500;
+/** Chat details looked up for live messages are reused for this long. */
+const LIVE_ENTITY_MS = 10 * 60_000;
+
+interface Live {
+  acct: string;
+  /** Connected and listening. */
+  active: boolean;
+  /** Set to end the hold (idle, stopping, failed): queued messages are then left to the sync. */
+  stopping: boolean;
+  /** Ends the holder's current pause early. */
+  wake: () => void;
+  /** The sealed session of the connection (for noteError). */
+  sealed?: string;
+  /** When live messages last checked that the session is still the account's (see liveCurrent). */
+  checkedAt: number;
+  /** Bumped when the connection dropped or Telegram said updates were lost: nothing before it can be chained. */
+  gen: number;
+  /**
+   * Per update box ("common": private chats and basic groups; "c<id>": one channel or supergroup): the last
+   * pts seen, and how many gaps (pts jumps: updates that never arrived) there were.
+   */
+  boxes: Map<string, { pts: number; gaps: number }>;
+  /** The unbroken stretch of updates each update came in ("<gen>:<box>:<gaps>"). */
+  tags: WeakMap<object, string>;
+  /**
+   * Per chat: ids stored live within one unbroken stretch (tag). Top may go from T up to a new message M only
+   * when T is one of them: every message after T then came in the same stretch and was stored in order.
+   * A failed message leaves the chat with tag "" so nothing chains across it.
+   */
+  chains: Map<string, { tag: string; ids: number[] }>;
+  /** Message ids per chat still waiting in the queue (top must not pass them). */
+  queued: Map<string, Set<number>>;
+  /** Live messages are stored one at a time, in the order they arrived. */
+  queue: Promise<void>;
+  pending: number;
+  /** Chats and group senders looked up for live messages, by peer id (GramJS would page through the dialog list, or re-fetch the message). */
+  entities: Map<string, { e: unknown; at: number }>;
+}
+
+/**
+ * Called by every inbox poll from a page someone is looking at: keeps (or starts) the live connection of
+ * each signed-in account. Cheap, never throws; does nothing on Vercel.
+ */
+export function touchTelegramLive(): void {
+  try {
+    if (process.env.VERCEL || shuttingDown()) return;
+    const now = Date.now();
+    G.__tgLiveTouchedAt = now;
+    // Polls come often; look for accounts to start at most every few seconds.
+    if (now - (G.__tgLiveArmedAt ?? 0) < 3_000) return;
+    G.__tgLiveArmedAt = now;
+    armLive().catch((e) => console.error("[telegram account] live updates not started:", errWhere(e)));
+  } catch (e) {
+    console.error("[telegram account] live updates not started:", errWhere(e));
+  }
+}
+
+async function armLive() {
+  await loadSettings();
+  if (!telegramUserAvailable()) return;
+  for (const acct of await connectedAccounts()) {
+    if (liveBy[acct] || (liveRetryBy[acct] ?? 0) > Date.now()) continue;
+    // Telegram asked us to wait: not even a connect until then.
+    const flood = await kvGet<number>(tgKeys(acct).flood);
+    if (flood && flood > Date.now()) continue;
+    // Checked again after the awaits: another poll may have started it meanwhile.
+    if (liveBy[acct] || shuttingDown()) continue;
+    void runLive(acct);
+  }
+}
+
+/** Holds the account's connection and listens until idle, stopped or failed. Never throws. */
+async function runLive(acct: string) {
+  const K = tgKeys(acct);
+  let wake = () => {};
+  const L: Live = {
+    acct,
+    active: false,
+    stopping: false,
+    wake: () => wake(),
+    checkedAt: 0,
+    gen: 0,
+    boxes: new Map(),
+    tags: new WeakMap(),
+    chains: new Map(),
+    queued: new Map(),
+    queue: Promise.resolve(),
+    pending: 0,
+    entities: new Map(),
+  };
+  liveBy[acct] = L;
+  const pause = (ms: number) =>
+    new Promise<void>((r) => {
+      const t = setTimeout(r, ms);
+      wake = () => {
+        clearTimeout(t);
+        r();
+      };
+    });
+  let failed = true;
+  try {
+    await withTelegram(
+      acct,
+      async (client, ctx) => {
+        L.sealed = ctx.sealed;
+        const detach = listenLive(L, client);
+        try {
+          // Asking for the update state tells Telegram to push this connection updates from now on.
+          await withTimeout(client.invoke(new Api.updates.GetState()), 15_000, "Starting live updates");
+          L.active = true;
+          const started = Date.now();
+          let checked = started;
+          let downSince: number | undefined;
+          for (;;) {
+            if (L.stopping || ctx.aborted || shuttingDown()) break;
+            if (Date.now() - (G.__tgLiveTouchedAt ?? 0) > LIVE_IDLE_MS || Date.now() - started > LIVE_MAX_MS) break;
+            await pause(5_000);
+            if (client.connected) downSince = undefined;
+            else {
+              downSince ??= Date.now();
+              // GramJS gave up reconnecting: let go (a later poll opens a fresh connection) instead of holding a dead one.
+              if (Date.now() - downSince > LIVE_DOWN_MS) throw new Error("The live Telegram connection dropped.");
+            }
+            if (Date.now() - checked >= 15_000) {
+              checked = Date.now();
+              // Signed out, or signed in again (a new session): this connection isn't the account's any more.
+              if ((await getMeta(K.session)) !== ctx.sealed) break;
+            }
+          }
+          // Idle, stopped or signed out: not a failure, so the next poll may start it again at once.
+          failed = ctx.aborted;
+        } finally {
+          L.active = false;
+          L.stopping = true;
+          detach();
+        }
+      },
+      { waitMs: 0, timeoutMs: LIVE_MAX_MS + 60_000, what: "Live updates" },
+    );
+  } catch (e) {
+    failed = true;
+    if (!(e instanceof LeaseBusyError) && !shuttingDown()) console.error(`[telegram account ${acct}] live updates stopped:`, errWhere(e));
+  } finally {
+    L.active = false;
+    L.stopping = true;
+    L.wake();
+    if (failed) liveRetryBy[acct] = Date.now() + LIVE_RETRY_MS;
+    if (liveBy[acct] === L) liveBy[acct] = undefined;
+  }
+}
+
+/** Adds the update handlers to the client; returns a function that removes them. */
+function listenLive(L: Live, client: TelegramClient): () => void {
+  // GramJS calls these without waiting and only logs what they throw; still, nothing may escape them.
+  const raw = new Raw({});
+  const onRaw = (u: unknown) => {
+    try {
+      noteUpdate(L, u);
+    } catch (e) {
+      L.gen++;
+      console.error("[telegram account] live update not understood:", errWhere(e));
+    }
+  };
+  const news = new NewMessage({});
+  const onNew = (e: NewMessageEvent) => {
+    try {
+      enqueueLive(L, client, e);
+    } catch (err) {
+      L.gen++;
+      console.error("[telegram account] live message not handled:", errWhere(err));
+    }
+  };
+  // Raw first: it tags each update before the message handler sees it.
+  client.addEventHandler(onRaw, raw);
+  client.addEventHandler(onNew, news);
+  return () => {
+    client.removeEventHandler(onNew, news);
+    client.removeEventHandler(onRaw, raw);
+  };
+}
+
+/**
+ * Checks that updates arrive without gaps (each update's pts follows the previous one of its box) and tags
+ * each update with its unbroken stretch. A gap, a dropped connection or "too many updates" starts a new one.
+ */
+function noteUpdate(L: Live, u: unknown) {
+  if (u instanceof UpdateConnectionState || u instanceof Api.UpdatesTooLong) {
+    L.gen++;
+    return;
+  }
+  if (u instanceof Api.UpdateChannelTooLong) {
+    const b = L.boxes.get(`c${u.channelId}`);
+    if (b) b.gaps++;
+    return;
+  }
+  const x = u as { pts?: unknown; ptsCount?: unknown; channelId?: unknown; message?: { peerId?: unknown } };
+  if (typeof x.pts !== "number" || typeof x.ptsCount !== "number") return;
+  const peer = x.message?.peerId;
+  const key = x.channelId != null ? `c${x.channelId}` : peer instanceof Api.PeerChannel ? `c${peer.channelId}` : "common";
+  let b = L.boxes.get(key);
+  if (!b) L.boxes.set(key, (b = { pts: x.pts, gaps: 0 })); // the first one seen: nothing to compare with yet
+  else if (x.pts - x.ptsCount === b.pts) b.pts = x.pts;
+  else if (x.pts > b.pts) {
+    // Updates in between never came (or were our own requests' results): don't chain across them.
+    b.pts = x.pts;
+    b.gaps++;
+  }
+  L.tags.set(u as object, `${L.gen}:${key}:${b.gaps}`);
+}
+
+function enqueueLive(L: Live, client: TelegramClient, e: NewMessageEvent) {
+  const msg = e.message;
+  if (L.stopping || !(msg instanceof Api.Message)) return;
+  if (L.pending >= LIVE_QUEUE_MAX) {
+    // Too many at once: the sync fetches these, and nothing queued before may chain past them.
+    L.gen++;
+    return;
+  }
+  const tag = L.tags.get(e.originalUpdate as object);
+  const peerId = utils.getPeerId(msg.peerId);
+  let ids = L.queued.get(peerId);
+  if (!ids) L.queued.set(peerId, (ids = new Set()));
+  ids.add(msg.id);
+  L.pending++;
+  L.queue = L.queue.then(async () => {
+    let cancelled = false;
+    try {
+      if (!L.stopping) await withTimeout(storeLive(L, client, msg, peerId, tag, () => cancelled), LIVE_MSG_MS, "Storing a live message");
+    } catch (err) {
+      cancelled = true;
+      // Left to the sync; top can't move past this message until the sync has it.
+      L.chains.set(peerId, { tag: "", ids: [] });
+      if (!L.stopping) {
+        console.error(`[telegram account ${L.acct}] live message not stored:`, errWhere(err));
+        await noteError(err, L.acct, L.sealed);
+      }
+    } finally {
+      L.pending--;
+      const q = L.queued.get(peerId);
+      q?.delete(msg.id);
+      if (q && !q.size) L.queued.delete(peerId);
+    }
+  });
+}
+
+/** Stores one live message like the sync would, and moves the chat's top up when that's safe. */
+async function storeLive(L: Live, client: TelegramClient, msg: Api.Message, peerId: string, tag: string | undefined, cancelled: () => boolean) {
+  const acct = L.acct;
+  const K = tgKeys(acct);
+  const chat = await liveChat(L, client, msg, peerId);
+  if (chat === undefined) throw new Error("Couldn't tell which chat a new Telegram message belongs to.");
+  // Signed out (or in again) meanwhile: storing it would bring back a chat of an account that's gone.
+  if (cancelled() || !(await liveCurrent(L))) return;
+  // A chat new to the inbox gets a top from its first message (below), as the sync does for new chats.
+  const isNew = !Number((await getMeta(K.top + peerId)) ?? 0) && !(await getConversation(tgConvId(acct, peerId)));
+  const res = await ingestMessage(acct, msg, { chat, countUnread: true, senderOf: () => liveSender(L, client, msg) });
+  if (cancelled() || !(await liveCurrent(L))) return;
+
+  const chain = L.chains.get(peerId);
+  const top = Number((await getMeta(K.top + peerId)) ?? 0) || 0;
+  const earlier = [...(L.queued.get(peerId) ?? [])].some((id) => id < msg.id);
+  // Without a top the sync would continue from the newest stored message, past any it missed in between.
+  // This message's id goes into the chain below, so later ones move top on from it.
+  if (isNew && res && !top) await setMeta(K.top + peerId, msg.id);
+  else if (tag && chain?.tag === tag && chain.ids.includes(top) && msg.id > top && !earlier && !cancelled()) await setMeta(K.top + peerId, msg.id);
+  if (tag && chain?.tag === tag) {
+    chain.ids.push(msg.id);
+    if (chain.ids.length > 20) chain.ids.shift();
+  } else if (tag) L.chains.set(peerId, { tag, ids: [msg.id] });
+
+  // Name, photo and folder attributes, as the sync would bring them in line (the unread count was counted by ingest).
+  await refreshConversation(acct, peerId, chat, undefined, res?.conversation);
+}
+
+/**
+ * The chat a live message belongs to: as sent with the update, else looked up with one small request.
+ * GramJS's own msg.getChat() would page through the dialog list instead. undefined: leave it to the sync.
+ */
+async function liveChat(L: Live, client: TelegramClient, msg: Api.Message, peerId: string): Promise<unknown> {
+  const sent = (msg as unknown as { chat?: unknown }).chat;
+  if (L.entities.size > 1000) L.entities.clear();
+  if (sent && !(sent as { min?: boolean }).min) {
+    L.entities.set(peerId, { e: sent, at: Date.now() });
+    return sent;
+  }
+  const hit = L.entities.get(peerId);
+  if (hit && Date.now() - hit.at < LIVE_ENTITY_MS) return hit.e;
+  const flood = await kvGet<number>(tgKeys(L.acct).flood);
+  if (!(flood && flood > Date.now())) {
+    const peer = (await savedPeer(L.acct, peerId)) ?? cachedPeer(client, peerId);
+    if (peer) {
+      const e = await withTimeout(client.getEntity(peer), 10_000, "Reading a Telegram chat");
+      L.entities.set(peerId, { e, at: Date.now() });
+      return e;
+    }
+  }
+  // A partial copy still has the name (its photo isn't used).
+  return sent;
+}
+
+/** The input peer GramJS has cached for an id, or undefined (its cache throws when it has none). */
+function cachedPeer(client: TelegramClient, id: string): Api.TypeInputPeer | undefined {
+  try {
+    return client._entityCache.get(id) as Api.TypeInputPeer | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the holder may still store messages: not stopping, and the session is still the one it connected
+ * with (read at most every 2 s, like the sync's carryOn). Once it isn't, the hold ends.
+ */
+async function liveCurrent(L: Live): Promise<boolean> {
+  if (L.stopping) return false;
+  if (Date.now() - L.checkedAt < 2_000) return true;
+  if ((await getMeta(tgKeys(L.acct).session)) !== L.sealed) {
+    L.stopping = true;
+    L.wake();
+    return false;
+  }
+  L.checkedAt = Date.now();
+  return !L.stopping;
+}
+
+/**
+ * A live group message's sender (for its name). Basic groups' updates carry no users, and GramJS's
+ * msg.getSender() would then make one or two requests per message (users.GetUsers, or re-fetching the
+ * message). Here: as sent with the update, else looked up once per sender (reused for a while), and only
+ * when its access hash is already known. undefined: the message is stored without a sender name.
+ */
+async function liveSender(L: Live, client: TelegramClient, msg: Api.Message): Promise<unknown> {
+  const id = msg.senderId?.toString();
+  if (!id) return undefined;
+  const sent = msg.sender;
+  if (sent && !(sent as { min?: boolean }).min) {
+    L.entities.set(id, { e: sent, at: Date.now() });
+    return sent;
+  }
+  const hit = L.entities.get(id);
+  if (hit && Date.now() - hit.at < LIVE_ENTITY_MS) return hit.e ?? sent;
+  const flood = await kvGet<number>(tgKeys(L.acct).flood);
+  if (flood && flood > Date.now()) return sent;
+  const peer = cachedPeer(client, id);
+  if (!peer) return sent;
+  try {
+    const e = await withTimeout(client.getEntity(peer), 10_000, "Reading a Telegram user");
+    L.entities.set(id, { e, at: Date.now() });
+    return e;
+  } catch (err) {
+    // Not asked again for a minute; a flood wait pauses the sync like any other.
+    L.entities.set(id, { e: sent, at: Date.now() - LIVE_ENTITY_MS + 60_000 });
+    if (floodSeconds(err)) await noteError(err, L.acct, L.sealed);
+    return sent;
+  }
+}
+
+/** Stopping the process: end every live hold and close every connection now; the leases are released once closed. */
+async function closeAllTelegram() {
+  for (const L of Object.values(liveBy)) {
+    if (!L) continue;
+    L.stopping = true;
+    L.wake();
+  }
+  for (const s of Object.values(sharedBy)) s?.close();
+  await Promise.allSettled(Object.values(closingBy));
+}
+onShutdown("telegram", closeAllTelegram);
 
 /* ---------- sending ---------- */
 
@@ -1272,6 +1721,14 @@ export async function logoutTelegramUser(acct: string): Promise<void> {
       }
     }
   }
+  // End the live hold and let the message being stored finish first, or it would bring a chat back after
+  // the ones below are removed (queued ones are skipped once it's stopping; each is capped at LIVE_MSG_MS).
+  const L = liveBy[acct];
+  if (L) {
+    L.stopping = true;
+    L.wake();
+    await withTimeout(L.queue, LIVE_MSG_MS + 5_000, "Stopping live updates").catch(() => {});
+  }
   await Promise.all([K.session, K.me, K.uid, K.owner, K.error, K.syncLast, K.syncError, K.folders, K.foldersAt, K.muteDefaults].map((k) => deleteMeta(k)));
   for (const conv of await listConversations()) if (conv.platform === "telegram" && conv.source === "user" && accountOf(conv) === acct) await deleteConversation(conv.id);
   for (const prefix of [K.hist, K.peer, K.top, K.readPending, K.want]) await deleteMeta(prefix, true);
@@ -1287,6 +1744,8 @@ type AppStatusTelegramUser = PlatformStatus & {
   ownerId?: string;
   lastSync?: number;
   syncError?: string;
+  /** Some account's new messages arrive live (see touchTelegramLive). */
+  live: boolean;
   accounts: TelegramAccountStatus[];
 };
 
@@ -1298,6 +1757,8 @@ async function accountStatus(acct: string): Promise<TelegramAccountStatus> {
     id: acct,
     name: me as string | undefined,
     connected,
+    // This process's live connection (one machine only; never on Vercel).
+    live: connected && Boolean(liveBy[acct]?.active),
     error: connected ? undefined : (error as string | undefined),
     ownerId: ownerId as string | undefined,
     lastSync: lastSync as number | undefined,
@@ -1306,27 +1767,28 @@ async function accountStatus(acct: string): Promise<TelegramAccountStatus> {
 }
 
 /**
- * Read from the store (not from a live connection, which no instance keeps). The top-level fields sum
- * up all accounts (connected if any is); `accounts` lists each one that is signed in or needs signing in again.
+ * Read from the store, plus whether this process holds a live connection (one machine only). The top-level
+ * fields sum up all accounts (connected if any is); `accounts` lists each one that is signed in or needs signing in again.
  */
 export async function telegramUserStatus(): Promise<AppStatusTelegramUser> {
   const available = telegramUserAvailable();
   const [all, login] = await Promise.all([listAccounts().then((ids) => Promise.all(ids.map(accountStatus))), readLogin().then(publicLogin)]);
   // "main" with no session and no error is just an empty slot.
   const accounts = available ? all.filter((a) => a.connected || a.error || a.id !== MAIN) : [];
-  const live = accounts.filter((a) => a.connected);
-  const first = live[0];
+  const signedIn = accounts.filter((a) => a.connected);
+  const first = signedIn[0];
   return {
     available,
-    configured: live.length > 0,
-    connected: live.length > 0,
-    account: live.map((a) => a.name).filter(Boolean).join(", ") || undefined,
+    configured: signedIn.length > 0,
+    connected: signedIn.length > 0,
+    account: signedIn.map((a) => a.name).filter(Boolean).join(", ") || undefined,
     mode: "account",
-    error: live.length ? undefined : accounts.find((a) => a.error)?.error,
+    error: signedIn.length ? undefined : accounts.find((a) => a.error)?.error,
     login,
     ownerId: first?.ownerId,
     lastSync: first?.lastSync,
     syncError: first?.syncError,
+    live: accounts.some((a) => a.live),
     accounts,
   };
 }

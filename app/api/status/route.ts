@@ -1,5 +1,6 @@
 import { requireUser } from "@/lib/auth";
 import { demoEnabled } from "@/lib/demo";
+import { canWaitForUpdates } from "@/lib/events";
 import { deployEnvMessage, missingDeployEnv } from "@/lib/deploy-env";
 import { usingBlob } from "@/lib/files";
 import { messengerStatus } from "@/lib/platforms/messenger";
@@ -23,6 +24,8 @@ export async function GET() {
     publicUrl: cfg("PUBLIC_URL") || undefined,
     // "blob": the browser uploads files to Blob storage first (Vercel); "form": files go in the message form.
     uploads: usingBlob() ? "blob" : "form",
+    // "wait": /api/updates?wait=1 holds its answer until something changes (one machine); "poll" on Vercel.
+    updates: canWaitForUpdates() ? "wait" : "poll",
     // Vercel settings still missing (e.g. BLOB_READ_WRITE_TOKEN: sending files fails until it's set).
     setupError: missing.length ? deployEnvMessage(missing) : undefined,
   };

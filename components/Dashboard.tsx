@@ -85,7 +85,8 @@ export default function Dashboard() {
     loadRef.current = load;
   }, [load]);
 
-  // Refresh when something changes (the inbox's update feed is checked every few seconds), and every 30 s anyway.
+  // Refresh when something changes (the inbox's update feed is checked every few seconds, or held open
+  // until a change where the server supports it), and every 30 s anyway.
   useEffect(() => {
     let stopped = false;
     let running = false;
@@ -94,11 +95,34 @@ export default function Dashboard() {
     let cursor: number | null = null;
     let failures = 0;
     let lastRefresh = Date.now();
+    /** The server holds /api/updates?wait=1 until something changes (from /api/status). */
+    let canWait = false;
+    /**
+     * The last held request came back at once with nothing (or with "reset", e.g. two server processes
+     * answering in turn): don't ask again right away.
+     */
+    let quickEmpty = false;
+    /** The updates request in flight (so it can be ended early), and whether it is a held one. */
+    let current: { abort: AbortController; wait: boolean } | undefined;
+    /** We ended the request in flight ourselves: not a failure. */
+    let cutShort = false;
+    /** Asked to check again as soon as the one running finishes. */
+    let again = false;
+    const aborter = new AbortController();
     const visible = () => document.visibilityState === "visible";
+    void fetch("/api/status", { signal: aborter.signal })
+      .then((r) => (r.ok ? (r.json() as Promise<{ updates?: "wait" | "poll" }>) : null))
+      .then((s) => {
+        canWait = s?.updates === "wait";
+      })
+      .catch(() => {});
 
+    // At most one stats reload per 800 ms, however often changes come (held answers can come every few
+    // hundred ms in a busy chat, and a debounce reset by each one would never fire).
     const refresh = () => {
-      clearTimeout(debounce);
+      if (debounce) return;
       debounce = setTimeout(() => {
+        debounce = undefined;
         lastRefresh = Date.now();
         void loadRef.current(true);
       }, 800);
@@ -112,38 +136,76 @@ export default function Dashboard() {
         const q = new URLSearchParams();
         if (cursor !== null) q.set("since", String(cursor));
         if (visible()) q.set("visible", "1");
+        const wait = canWait && visible() && cursor !== null;
+        if (wait) q.set("wait", "1");
         const qs = q.toString();
-        const r = await fetch(`/api/updates${qs ? `?${qs}` : ""}`, { cache: "no-store" });
-        if (r.status === 401) return void (window.location.href = "/login");
-        if (!r.ok) throw new Error(`Updates failed (${r.status})`);
-        const u = (await r.json()) as { cursor: number; reset?: boolean; events?: unknown[] };
-        const changed = cursor !== null && (u.reset || (u.events?.length ?? 0) > 0);
-        cursor = u.cursor;
-        failures = 0;
-        if (changed) refresh();
+        const started = Date.now();
+        const c = { abort: new AbortController(), wait };
+        current = c;
+        // A connection that died quietly would otherwise hang until the browser gives up (the server holds 25 s at most).
+        const timeout = setTimeout(() => c.abort.abort(), wait ? 35_000 : 20_000);
+        try {
+          const r = await fetch(`/api/updates${qs ? `?${qs}` : ""}`, { cache: "no-store", signal: c.abort.signal });
+          if (r.status === 401) return void (window.location.href = "/login");
+          if (!r.ok) throw new Error(`Updates failed (${r.status})`);
+          const u = (await r.json()) as { cursor: number; reset?: boolean; events?: unknown[] };
+          const changed = cursor !== null && (u.reset || (u.events?.length ?? 0) > 0);
+          quickEmpty = wait && (Boolean(u.reset) || (!changed && Date.now() - started < 1000));
+          cursor = u.cursor;
+          failures = 0;
+          if (changed) refresh();
+        } finally {
+          clearTimeout(timeout);
+          if (current === c) current = undefined;
+        }
       } catch {
-        failures++;
+        quickEmpty = false;
+        // Ended by us (tab hidden, or a fresh one asked for): not a failure.
+        if (!cutShort) failures++;
       } finally {
         running = false;
+        cutShort = false;
         if (!stopped) {
           if (visible() && Date.now() - lastRefresh >= 30_000) refresh();
-          // Each check is a serverless call; the dashboard needn't be as quick as the inbox.
+          // Each check is a serverless call; the dashboard needn't be as quick as the inbox. A held
+          // request already waited for a change, so the next one goes out right away.
           const base = visible() ? 10_000 : 60_000;
-          timer = setTimeout(() => void tick(), failures ? Math.min(60_000, base * 2 ** Math.min(failures, 4)) : base);
+          const next = again ? 0 : canWait && visible() && !quickEmpty ? 300 : base;
+          again = false;
+          timer = setTimeout(() => void tick(), failures && next ? Math.min(60_000, base * 2 ** Math.min(failures, 4)) : next);
         }
       }
     }
 
+    /** Ends the request in flight now (it isn't counted as a failure). */
+    const cut = () => {
+      if (!current) return;
+      cutShort = true;
+      current.abort.abort();
+    };
+    // Back on the tab: check now. A request still in flight may be on a connection that died meanwhile,
+    // so it is replaced by a fresh one. A held request is no use to a hidden tab: ended.
     const wake = () => {
-      if (visible()) void tick();
+      if (!visible()) {
+        if (current?.wait) cut();
+        return;
+      }
+      if (running) {
+        again = true;
+        cut();
+      } else void tick();
     };
     void tick();
     document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", wake);
     return () => {
       stopped = true;
       clearTimeout(timer);
       clearTimeout(debounce);
+      aborter.abort();
+      current?.abort.abort();
       document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", wake);
     };
   }, []);
 

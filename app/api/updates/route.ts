@@ -1,16 +1,22 @@
 import { after } from "next/server";
 import { requireUser } from "@/lib/auth";
-import { updatesSince } from "@/lib/events";
-import { syncTelegram } from "@/lib/platforms/telegram-user";
+import { canWaitForUpdates, updatesSince, waitForUpdates } from "@/lib/events";
+import { syncTelegram, touchTelegramLive } from "@/lib/platforms/telegram-user";
 
 export const dynamic = "force-dynamic";
-// The answer is immediate; the Telegram sync run in after() can take up to ~110 s (see syncTelegram).
+// The answer is immediate (or, with wait=1 on one machine, within ~25 s); the Telegram sync run in
+// after() can take up to ~110 s (see syncTelegram).
 export const maxDuration = 300;
+
+/** wait=1: the longest an answer is held back when nothing has changed yet. */
+const WAIT_MS = 25_000;
 
 /**
  * What changed since `since` (an event number from the previous answer), for open inboxes,
  * which ask every few seconds. `since` missing or -1: just returns the current cursor.
  * `visible=1`: the page is in front, so this poll may also fetch new Telegram messages.
+ * `wait=1` (only where GET /api/status says updates: "wait"; ignored on Vercel): when nothing is new yet,
+ * the answer waits for the next change, up to WAIT_MS, so the inbox can ask again right away.
  */
 export async function GET(req: Request) {
   const auth = await requireUser();
@@ -19,11 +25,22 @@ export async function GET(req: Request) {
   const raw = q.get("since");
   const since = raw === null ? -1 : Number(raw);
   if (!Number.isSafeInteger(since) || since < -1) return Response.json({ error: "Bad since" }, { status: 400 });
-  // There's no live Telegram connection: inboxes someone is looking at are what fetch new Telegram
-  // messages (throttled to one sync every ~20 s across all instances; it lands in a later poll).
-  // Background tabs don't, which keeps function time and Telegram traffic down.
-  if (q.get("visible") === "1") after(() => syncTelegram());
-  const u = await updatesSince(since < 0 ? Number.MAX_SAFE_INTEGER : since);
+  const longLived = canWaitForUpdates();
+  if (q.get("visible") === "1") {
+    // One machine: keep each Telegram account's connection open and listening while someone looks.
+    touchTelegramLive();
+    // Inboxes someone is looking at also fetch new Telegram messages (throttled to one sync every ~20 s,
+    // or ~60 s while live, across all instances). Background tabs don't, which keeps traffic down.
+    // In a long-lived process it starts now (a held answer would delay after() by up to WAIT_MS);
+    // on Vercel it runs after the answer.
+    if (longLived) void syncTelegram();
+    else after(() => syncTelegram());
+  }
   // A first call (no cursor yet) only wants the cursor; the inbox loads everything itself.
-  return Response.json(since < 0 ? { cursor: u.cursor, reset: false, events: [] } : u, { headers: { "cache-control": "no-store" } });
+  if (since < 0) {
+    const u = await updatesSince(Number.MAX_SAFE_INTEGER);
+    return Response.json({ cursor: u.cursor, reset: false, events: [] }, { headers: { "cache-control": "no-store" } });
+  }
+  const u = q.get("wait") === "1" && longLived ? await waitForUpdates(since, WAIT_MS, req.signal) : await updatesSince(since);
+  return Response.json(u, { headers: { "cache-control": "no-store" } });
 }

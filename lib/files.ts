@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { del, get, head, put } from "@vercel/blob";
+import { del, get, head, list, put } from "@vercel/blob";
 import { onVercel, requireDeployEnv } from "./deploy-env";
 
 /*
@@ -75,6 +75,59 @@ export async function deleteFile(key: string): Promise<void> {
     return;
   }
   await fs.unlink(diskPath(key)).catch(() => {});
+}
+
+/** Stored files under a folder ("avatars/", "media/", "uploads/"): how many, and their total size in bytes. */
+export async function folderUsage(prefix: string): Promise<{ files: number; bytes: number }> {
+  if (blob()) {
+    let files = 0;
+    let bytes = 0;
+    let cursor: string | undefined;
+    do {
+      const page = await list({ prefix, cursor, limit: 1000 });
+      for (const b of page.blobs) {
+        files++;
+        bytes += b.size;
+      }
+      cursor = page.hasMore ? page.cursor : undefined;
+    } while (cursor);
+    return { files, bytes };
+  }
+  const walk = async (dir: string): Promise<{ files: number; bytes: number }> => {
+    const out = { files: 0, bytes: 0 };
+    for (const e of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        const sub = await walk(p);
+        out.files += sub.files;
+        out.bytes += sub.bytes;
+      } else if (e.isFile()) {
+        out.files++;
+        out.bytes += (await fs.stat(p).catch(() => ({ size: 0 }))).size;
+      }
+    }
+    return out;
+  };
+  return walk(diskPath(prefix));
+}
+
+/** Deletes every stored file under a folder ("avatars/", "media/", "uploads/"). Returns how many were removed. */
+export async function deleteFolder(prefix: string): Promise<number> {
+  if (!/^[a-z]+\/$/.test(prefix)) throw new Error("Bad folder");
+  if (blob()) {
+    let removed = 0;
+    let cursor: string | undefined;
+    do {
+      const page = await list({ prefix, cursor, limit: 1000 });
+      if (page.blobs.length) await del(page.blobs.map((b) => b.url));
+      removed += page.blobs.length;
+      cursor = page.hasMore ? page.cursor : undefined;
+    } while (cursor);
+    return removed;
+  }
+  const { files } = await folderUsage(prefix);
+  await fs.rm(diskPath(prefix), { recursive: true, force: true });
+  return files;
 }
 
 export async function putJson(key: string, value: unknown) {

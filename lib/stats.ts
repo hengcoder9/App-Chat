@@ -1,4 +1,7 @@
-import { listConversations, messagesSince } from "./store";
+import { getMeta, listConversations, messagesSince } from "./store";
+
+/** Meta key: when "Reset dashboard stats" was used (Admin → Data). Messages before it are not counted. */
+export const STATS_SINCE_KEY = "stats.since";
 import type { Message, Platform } from "./types";
 
 export interface StatsQuery {
@@ -22,6 +25,8 @@ export interface Totals {
 
 export interface Stats {
   range: { from: number; to: number; days: number };
+  /** Set when the stats were reset on /admin: nothing before this time is counted. */
+  countingSince?: number;
   totals: Totals;
   previous: Totals;
   unreadNow: number;
@@ -93,7 +98,10 @@ export async function computeStats(q: StatsQuery): Promise<Stats> {
   const to = now + 1;
   const prevFrom = from - days * DAY;
 
-  const [all, recent] = await Promise.all([listConversations(), messagesSince(prevFrom)]);
+  const [all, older, sinceRaw] = await Promise.all([listConversations(), messagesSince(prevFrom), getMeta(STATS_SINCE_KEY)]);
+  // Stats were reset on /admin: count only what came after.
+  const since = Number(sinceRaw ?? 0) || 0;
+  const recent = since ? older.filter((m) => m.at >= since) : older;
   const hasSamples = all.some((c) => c.demo);
   // "Saved Messages" is your own notes chat on Telegram, not a conversation with anyone.
   const isSelfChat = (c: (typeof all)[number]) => c.source === "user" && c.subtitle === "Your cloud chat";
@@ -135,6 +143,7 @@ export async function computeStats(q: StatsQuery): Promise<Stats> {
 
   return {
     range: { from, to, days },
+    countingSince: since || undefined,
     totals: totalsFor(chats, from, to),
     previous: totalsFor(chats, prevFrom, from),
     unreadNow: convs.reduce((n, c) => n + c.unread, 0),
