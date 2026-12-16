@@ -1,0 +1,443 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Stats, Totals } from "@/lib/stats";
+import type { Platform } from "@/lib/types";
+import { Icon, PlatformIcon, paths, platformName } from "./icons";
+
+/* Series colours = the platform colours used everywhere else in the app (validated as a CVD-safe pair). */
+const SERIES: { key: Platform; color: string }[] = [
+  { key: "messenger", color: "#0866ff" },
+  { key: "telegram", color: "#229ed9" },
+];
+/* One-hue sequential ramp (light → dark) for the heatmap. */
+const RAMP = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
+const EMPTY_CELL = "#f1f3f5";
+const GRID = "#eceef1";
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+type Period = 7 | 30 | 90;
+type PlatformFilter = Platform | "all";
+
+const nf = new Intl.NumberFormat();
+const pct = (x: number) => `${Math.round(x * 100)}%`;
+function duration(min: number | null) {
+  if (min === null) return "–";
+  if (min < 1) return "< 1 min";
+  if (min < 60) return `${Math.round(min)} min`;
+  if (min < 1440) return `${(min / 60).toFixed(min < 600 ? 1 : 0)} h`;
+  return `${(min / 1440).toFixed(1)} d`;
+}
+const shortDate = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString([], { day: "numeric", month: "short" });
+const longDate = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+
+function useWidth<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [w, setW] = useState(0);
+  useEffect(() => {
+    if (!ref.current) return;
+    const ro = new ResizeObserver(([e]) => setW(Math.floor(e.contentRect.width)));
+    ro.observe(ref.current);
+    return () => ro.disconnect();
+  }, []);
+  return [ref, w] as const;
+}
+
+export default function Dashboard() {
+  const [days, setDays] = useState<Period>(30);
+  const [platform, setPlatform] = useState<PlatformFilter>("all");
+  const [samples, setSamples] = useState(true);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const q = new URLSearchParams({ days: String(days), platform, samples: samples ? "1" : "0", tz: String(new Date().getTimezoneOffset()) });
+    const r = await fetch(`/api/stats?${q}`);
+    if (r.status === 401) return void (window.location.href = "/login");
+    setStats(await r.json());
+    setLoading(false);
+  }, [days, platform, samples]);
+
+  useEffect(() => void load(), [load]);
+
+  // Refresh when new messages arrive.
+  useEffect(() => {
+    const es = new EventSource("/api/events");
+    let t: ReturnType<typeof setTimeout>;
+    es.onmessage = () => {
+      clearTimeout(t);
+      t = setTimeout(() => void load(), 800);
+    };
+    return () => {
+      clearTimeout(t);
+      es.close();
+    };
+  }, [load]);
+
+  const series = platform === "all" ? SERIES : SERIES.filter((s) => s.key === platform);
+
+  return (
+    <div className="min-h-dvh">
+      <header className="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
+          <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper" aria-label="Back to inbox"><Icon d={paths.back} /></Link>
+          <h1 className="mr-auto text-lg font-bold tracking-tight">Dashboard</h1>
+
+          {/* One filter row scopes everything below. */}
+          <Segmented label="Period" value={days} onChange={(v) => setDays(v as Period)} options={[[7, "7 days"], [30, "30 days"], [90, "90 days"]]} />
+          <Segmented label="Platform" value={platform} onChange={(v) => setPlatform(v as PlatformFilter)} options={[["all", "All"], ["messenger", "Messenger"], ["telegram", "Telegram"]]} />
+          {stats?.hasSamples && (
+            <label className="flex items-center gap-1.5 text-xs text-muted">
+              <input type="checkbox" checked={samples} onChange={(e) => setSamples(e.target.checked)} className="accent-ink" />
+              Include sample chats
+            </label>
+          )}
+        </div>
+      </header>
+
+      <main className={`mx-auto max-w-6xl space-y-5 px-4 py-6 transition-opacity ${loading && stats ? "opacity-60" : ""}`}>
+        {!stats ? (
+          <p className="text-sm text-muted">Loading…</p>
+        ) : (
+          <>
+            <Kpis stats={stats} />
+            <Card title="Messages per day" subtitle={`Received and sent, last ${stats.range.days} days`}>
+              <DailyChart stats={stats} series={series} />
+            </Card>
+            <div className="grid gap-5 lg:grid-cols-5">
+              <Card className="lg:col-span-3" title="Busiest times" subtitle="All messages by weekday and hour (your time zone)">
+                <Heatmap heat={stats.heat} />
+              </Card>
+              <Card className="lg:col-span-2" title="Most active chats" subtitle={`By messages in the last ${stats.range.days} days`}>
+                <TopChats top={stats.top} />
+              </Card>
+            </div>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+/* ---------------- filters & layout ---------------- */
+
+function Segmented<T extends string | number>({ label, value, options, onChange }: { label: string; value: T; options: [T, string][]; onChange: (v: T) => void }) {
+  return (
+    <div role="radiogroup" aria-label={label} className="flex rounded-lg bg-paper p-0.5 text-xs">
+      {options.map(([v, text]) => (
+        <button key={String(v)} role="radio" aria-checked={value === v} onClick={() => onChange(v)} className={`rounded-md px-2.5 py-1.5 font-medium transition ${value === v ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink"}`}>
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Card({ title, subtitle, className = "", action, children }: { title: string; subtitle?: string; className?: string; action?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <section className={`rounded-2xl border border-line bg-white p-5 shadow-sm ${className}`}>
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <div>
+          <h2 className="font-semibold">{title}</h2>
+          {subtitle && <p className="text-xs text-muted">{subtitle}</p>}
+        </div>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/* ---------------- KPI tiles ---------------- */
+
+function Kpis({ stats }: { stats: Stats }) {
+  const { totals: t, previous: p, range } = stats;
+  const vs = `vs previous ${range.days} days`;
+  const tiles: { label: string; value: string; delta?: string; hint: string }[] = [
+    { label: "Received", value: nf.format(t.received), delta: change(t.received, p.received), hint: vs },
+    { label: "Sent", value: nf.format(t.sent), delta: change(t.sent, p.sent), hint: t.failed ? `${t.failed} failed to send` : vs },
+    { label: "Active chats", value: nf.format(t.activeChats), delta: change(t.activeChats, p.activeChats), hint: vs },
+    { label: "Median reply time", value: duration(t.medianReplyMin), delta: t.medianReplyMin !== null && p.medianReplyMin !== null ? `was ${duration(p.medianReplyMin)}` : undefined, hint: "From a customer's message to your reply" },
+    { label: "Reply rate", value: t.replyRate === null ? "–" : pct(t.replyRate), delta: t.replyRate !== null && p.replyRate !== null ? `was ${pct(p.replyRate)}` : undefined, hint: "Chats with a new message that got an answer" },
+    { label: "Unread now", value: nf.format(stats.unreadNow), hint: "Across the chats in this view" },
+  ];
+  return (
+    <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+      {tiles.map((k) => (
+        <div key={k.label} className="rounded-2xl border border-line bg-white p-4 shadow-sm">
+          <div className="text-xs font-medium text-muted">{k.label}</div>
+          <div className="mt-1 text-[28px] leading-tight font-semibold tracking-tight">{k.value}</div>
+          {k.delta && <div className="mt-0.5 text-xs font-medium text-ink/80">{k.delta}</div>}
+          <div className="mt-0.5 text-[11px] text-muted">{k.hint}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function change(now: number, before: number) {
+  if (!before) return now ? "new this period" : undefined;
+  const d = (now - before) / before;
+  if (Math.abs(d) < 0.005) return "no change";
+  return `${d > 0 ? "▲" : "▼"} ${Math.abs(Math.round(d * 100))}%`;
+}
+
+/* ---------------- Messages per day: stacked bars ---------------- */
+
+function niceMax(v: number) {
+  if (v <= 4) return 4;
+  const p = 10 ** Math.floor(Math.log10(v));
+  const n = v / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+}
+
+/** Rect with rounded top corners only (data end), square at the baseline. */
+function topRounded(x: number, y: number, w: number, h: number, r: number) {
+  r = Math.min(r, w / 2, h);
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+}
+
+function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const [hover, setHover] = useState<number | null>(null);
+  const [table, setTable] = useState(false);
+
+  const rows = useMemo(
+    () => stats.daily.map((d) => ({ ...d, values: series.map((s) => d[s.key].in + d[s.key].out), total: series.reduce((n, s) => n + d[s.key].in + d[s.key].out, 0) })),
+    [stats.daily, series],
+  );
+  const seriesTotals = series.map((s, i) => rows.reduce((n, r) => n + r.values[i], 0));
+  const max = niceMax(Math.max(1, ...rows.map((r) => r.total)));
+
+  const H = 220, AXIS = 24, LEFT = 36, TOP = 10, RIGHT = 12;
+  const plotW = Math.max(0, width - LEFT - RIGHT);
+  const band = rows.length ? plotW / rows.length : 0;
+  const barW = Math.max(2, Math.min(28, band * 0.68));
+  const y = (v: number) => TOP + (H - TOP) - (v / max) * (H - TOP);
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => f * max);
+  const labelEvery = Math.ceil(rows.length / Math.max(2, Math.floor(plotW / 64)));
+  const empty = rows.every((r) => r.total === 0);
+
+  return (
+    <div>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        {series.length > 1 ? (
+          <ul className="flex flex-wrap gap-4 text-xs" aria-label="Legend">
+            {series.map((s, i) => (
+              <li key={s.key} className="flex items-center gap-1.5">
+                <span className="size-2.5 rounded-sm" style={{ background: s.color }} />
+                <span className="font-medium">{platformName(s.key)}</span>
+                <span className="text-muted tabular-nums">{nf.format(seriesTotals[i])}</span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <span />
+        )}
+        <button onClick={() => setTable((t) => !t)} className="rounded-lg border border-line px-2.5 py-1 text-xs font-medium text-muted hover:bg-paper hover:text-ink">
+          {table ? "Show chart" : "Show as table"}
+        </button>
+      </div>
+
+      {table ? (
+        <div className="scroll-thin max-h-80 overflow-auto rounded-lg border border-line">
+          <table className="w-full text-sm tabular-nums">
+            <thead className="sticky top-0 bg-paper text-left text-xs text-muted">
+              <tr>
+                <th className="px-3 py-2 font-medium">Date</th>
+                {series.map((s) => (
+                  <th key={s.key} colSpan={2} className="px-3 py-2 font-medium">{platformName(s.key)} in / out</th>
+                ))}
+                <th className="px-3 py-2 text-right font-medium">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...rows].reverse().map((r) => (
+                <tr key={r.date} className="border-t border-line">
+                  <td className="px-3 py-1.5">{longDate(r.date)}</td>
+                  {series.map((s) => (
+                    <td key={s.key} colSpan={2} className="px-3 py-1.5">{r[s.key].in} / {r[s.key].out}</td>
+                  ))}
+                  <td className="px-3 py-1.5 text-right font-medium">{r.total}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div ref={ref} className="relative" style={{ height: H + AXIS }} onMouseLeave={() => setHover(null)}>
+          {width > 0 && (
+            <svg width={width} height={H + AXIS} role="img" aria-label={`Messages per day. ${series.map((s, i) => `${platformName(s.key)} ${seriesTotals[i]}`).join(", ")}.`}>
+              {ticks.map((t) => (
+                <g key={t}>
+                  <line x1={LEFT} x2={width - RIGHT} y1={y(t) + 0.5} y2={y(t) + 0.5} stroke={GRID} />
+                  <text x={LEFT - 8} y={y(t)} dy="0.32em" textAnchor="end" className="fill-muted text-[10px] tabular-nums">{nf.format(t)}</text>
+                </g>
+              ))}
+              {rows.map((r, i) => {
+                const x = LEFT + i * band + (band - barW) / 2;
+                let acc = 0;
+                const last = r.values.reduce((li, v, k) => (v > 0 ? k : li), -1);
+                return (
+                  <g key={r.date} opacity={hover === null || hover === i ? 1 : 0.45}>
+                    {r.values.map((v, k) => {
+                      if (!v) return null;
+                      const below = acc;
+                      acc += v;
+                      const top = y(acc);
+                      // 2px surface gap between a segment and the one under it
+                      const bottom = y(below) - (below > 0 ? 2 : 0);
+                      const h = Math.max(1, bottom - top);
+                      return k === last ? (
+                        <path key={k} d={topRounded(x, top, barW, h, 4)} fill={series[k].color} />
+                      ) : (
+                        <rect key={k} x={x} y={top} width={barW} height={h} fill={series[k].color} />
+                      );
+                    })}
+                    {i % labelEvery === (rows.length - 1) % labelEvery && (
+                      <text x={LEFT + i * band + band / 2} y={H + 16} textAnchor={i === rows.length - 1 ? "end" : "middle"} dx={i === rows.length - 1 ? band / 2 : 0} className="fill-muted text-[10px]">{shortDate(r.date)}</text>
+                    )}
+                    {/* Hit area: the whole column, keyboard-focusable */}
+                    <rect
+                      x={LEFT + i * band} y={TOP} width={band} height={H - TOP} fill="transparent" tabIndex={0}
+                      aria-label={`${longDate(r.date)}: ${r.total} messages`}
+                      onMouseEnter={() => setHover(i)} onFocus={() => setHover(i)} onBlur={() => setHover(null)}
+                      className="outline-none"
+                    />
+                  </g>
+                );
+              })}
+              <line x1={LEFT} x2={width - RIGHT} y1={H + 0.5} y2={H + 0.5} stroke="#d5d9de" />
+            </svg>
+          )}
+          {empty && <p className="pointer-events-none absolute inset-0 grid place-items-center text-sm text-muted">No messages in this period.</p>}
+          {hover !== null && rows[hover] && (
+            <div
+              className="pointer-events-none absolute top-2 z-10 w-48 rounded-xl border border-line bg-white p-3 text-xs shadow-lg"
+              style={{ left: Math.min(Math.max(0, LEFT + hover * band + band / 2 - 96), Math.max(0, width - 192)) }}
+            >
+              <div className="mb-1.5 font-semibold">{longDate(rows[hover].date)}</div>
+              {series.map((s) => (
+                <div key={s.key} className="flex items-center gap-1.5 py-0.5">
+                  <span className="size-2 rounded-sm" style={{ background: s.color }} />
+                  <span className="flex-1">{platformName(s.key)}</span>
+                  <span className="text-muted tabular-nums">{rows[hover][s.key].in} in · {rows[hover][s.key].out} out</span>
+                </div>
+              ))}
+              <div className="mt-1.5 flex justify-between border-t border-line pt-1.5 font-medium">
+                <span>Total</span>
+                <span className="tabular-nums">{rows[hover].total}</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- Busiest times: heatmap ---------------- */
+
+function Heatmap({ heat }: { heat: number[][] }) {
+  const [hover, setHover] = useState<{ d: number; h: number } | null>(null);
+  const max = Math.max(0, ...heat.flat());
+  const color = (v: number) => (v === 0 ? EMPTY_CELL : RAMP[Math.min(RAMP.length - 1, Math.floor((v / max) * RAMP.length - 1e-9))]);
+  const busiest = heat
+    .flatMap((row, d) => row.map((v, h) => ({ d, h, v })))
+    .filter((c) => c.v > 0)
+    .sort((a, b) => b.v - a.v)
+    .slice(0, 3);
+  const hourLabel = (h: number) => `${String(h).padStart(2, "0")}:00`;
+
+  return (
+    <div>
+      <div className="relative overflow-x-auto pb-1" onMouseLeave={() => setHover(null)}>
+        <div className="grid min-w-[520px] gap-[2px]" style={{ gridTemplateColumns: "32px repeat(24, minmax(0, 1fr))" }}>
+          {heat.map((row, d) => (
+            <div key={d} className="contents">
+              <div className="pr-1 text-right text-[10px] leading-[18px] text-muted">{DAYS[d]}</div>
+              {row.map((v, h) => (
+                <div
+                  key={h}
+                  tabIndex={0}
+                  aria-label={`${DAYS[d]} ${hourLabel(h)}: ${v} messages`}
+                  onMouseEnter={() => setHover({ d, h })}
+                  onFocus={() => setHover({ d, h })}
+                  className={`h-[18px] rounded-[3px] outline-none ${hover && (hover.d !== d || hover.h !== h) ? "opacity-80" : ""} focus:ring-2 focus:ring-ink`}
+                  style={{ background: color(v) }}
+                />
+              ))}
+            </div>
+          ))}
+          <div />
+          {Array.from({ length: 24 }, (_, h) => (
+            <div key={h} className="text-center text-[10px] text-muted">{h % 3 === 0 ? h : ""}</div>
+          ))}
+        </div>
+        {hover && (
+          <div className="pointer-events-none absolute top-0 right-0 rounded-lg border border-line bg-white px-2.5 py-1.5 text-xs shadow-md">
+            <b>{DAYS[hover.d]} {hourLabel(hover.h)}–{hourLabel((hover.h + 1) % 24)}</b> · {heat[hover.d][hover.h]} messages
+          </div>
+        )}
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-muted">
+        <div className="flex items-center gap-1.5" aria-label="Colour scale">
+          Fewer
+          <span className="size-3 rounded-[3px]" style={{ background: EMPTY_CELL }} />
+          {RAMP.map((c) => <span key={c} className="size-3 rounded-[3px]" style={{ background: c }} />)}
+          More
+        </div>
+        {busiest.length > 0 && (
+          <p>
+            Busiest:{" "}
+            {busiest.map((b, i) => (
+              <span key={i} className="text-ink">
+                {i > 0 && ", "}
+                {DAYS[b.d]} {hourLabel(b.h)} ({b.v})
+              </span>
+            ))}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Top chats ---------------- */
+
+function TopChats({ top }: { top: Stats["top"] }) {
+  if (!top.length) return <p className="py-8 text-center text-sm text-muted">No messages in this period.</p>;
+  const max = Math.max(...top.map((t) => t.received + t.sent));
+  return (
+    <table className="w-full text-sm">
+      <thead className="text-left text-xs text-muted">
+        <tr>
+          <th className="pb-2 font-medium">Chat</th>
+          <th className="pb-2 text-right font-medium">In</th>
+          <th className="pb-2 text-right font-medium">Out</th>
+        </tr>
+      </thead>
+      <tbody>
+        {top.map((t) => (
+          <tr key={t.id} className="border-t border-line">
+            <td className="py-2 pr-2">
+              <Link href={`/?chat=${encodeURIComponent(t.id)}`} className="group flex min-w-0 items-center gap-2">
+                <PlatformIcon platform={t.platform} className={`size-4 shrink-0 ${t.platform === "telegram" ? "text-telegram" : "text-messenger"}`} />
+                <span className="truncate font-medium group-hover:underline">{t.title}</span>
+                {t.sample && <span className="shrink-0 text-[10px] text-muted">sample</span>}
+              </Link>
+              <div className="mt-1 h-1 rounded-full bg-paper">
+                <div className="h-1 rounded-full bg-ink/70" style={{ width: `${((t.received + t.sent) / max) * 100}%` }} />
+              </div>
+            </td>
+            <td className="py-2 text-right tabular-nums">{t.received}</td>
+            <td className="py-2 text-right tabular-nums">{t.sent}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}

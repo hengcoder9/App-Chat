@@ -1,0 +1,272 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
+import type { SessionUser } from "@/lib/types";
+import { Icon, MessengerIcon, TelegramIcon, paths } from "./icons";
+import { UserAvatar } from "./UserAvatar";
+
+interface Setting {
+  key: string;
+  group: "telegram-account" | "telegram-bot" | "facebook" | "app";
+  label: string;
+  help: string;
+  secret: boolean;
+  options?: string[];
+  placeholder?: string;
+  source: "admin" | "env" | "unset";
+  hasValue: boolean;
+  value: string;
+}
+
+interface AdminUser { id: string; email: string; name: string; role: "admin" | "member"; avatarUrl?: string; createdAt: number; you: boolean }
+
+const GROUPS: { id: Setting["group"]; title: string; desc: string; icon: React.ReactNode; test?: "telegram-account" | "telegram-bot" | "facebook"; required?: string[] }[] = [
+  { id: "telegram-account", title: "Telegram account app", desc: "Lets you sign in with your own Telegram account (QR code / phone). Get the values at my.telegram.org → API development tools.", icon: <span className="grid size-9 place-items-center rounded-xl bg-telegram text-white"><TelegramIcon className="size-5" /></span>, test: "telegram-account", required: ["TELEGRAM_API_ID", "TELEGRAM_API_HASH"] },
+  { id: "facebook", title: "Meta app (Facebook Messenger)", desc: "Powers “Continue with Facebook” for Pages and checks webhook signatures. From developers.facebook.com → your app → Settings → Basic.", icon: <span className="grid size-9 place-items-center rounded-xl bg-messenger text-white"><MessengerIcon className="size-5" /></span>, test: "facebook", required: ["MESSENGER_APP_ID", "MESSENGER_APP_SECRET"] },
+  { id: "telegram-bot", title: "Telegram bot (optional)", desc: "A bot from @BotFather. Its chats appear marked “bot”.", icon: <span className="grid size-9 place-items-center rounded-xl bg-telegram/15 text-telegram"><TelegramIcon className="size-5" /></span>, test: "telegram-bot", required: ["TELEGRAM_BOT_TOKEN"] },
+  { id: "app", title: "App", desc: "General settings.", icon: <span className="grid size-9 place-items-center rounded-xl bg-ink text-white"><Icon d={paths.settings} className="size-5" /></span> },
+];
+
+const input = "w-full rounded-lg border border-line bg-white px-3 py-2 text-sm outline-none transition focus:border-messenger focus:ring-4 focus:ring-messenger/10";
+
+export default function AdminPanel({ me }: { me: SessionUser }) {
+  const [tab, setTab] = useState<"apps" | "users">("apps");
+  return (
+    <div className="min-h-dvh">
+      <header className="sticky top-0 z-10 border-b border-line bg-white/90 backdrop-blur">
+        <div className="mx-auto flex max-w-4xl items-center gap-3 px-4 py-3">
+          <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper" aria-label="Back to inbox"><Icon d={paths.back} /></Link>
+          <h1 className="flex-1 text-lg font-bold tracking-tight">Admin</h1>
+          <span className="hidden text-xs text-muted sm:block">Signed in as {me.email}</span>
+        </div>
+        <nav className="mx-auto flex max-w-4xl gap-1 px-4">
+          {([["apps", "API apps"], ["users", "Users"]] as const).map(([id, label]) => (
+            <button key={id} onClick={() => setTab(id)} className={`border-b-2 px-3 py-2 text-sm font-medium transition ${tab === id ? "border-ink text-ink" : "border-transparent text-muted hover:text-ink"}`}>{label}</button>
+          ))}
+        </nav>
+      </header>
+      <main className="mx-auto max-w-4xl px-4 py-6">{tab === "apps" ? <ApiApps /> : <Users />}</main>
+    </div>
+  );
+}
+
+/* ---------------- API apps ---------------- */
+
+function ApiApps() {
+  const [settings, setSettings] = useState<Setting[] | null>(null);
+  const load = useCallback(async () => setSettings(await fetch("/api/admin/settings").then((r) => r.json())), []);
+  useEffect(() => void load(), [load]);
+
+  if (!settings) return <p className="text-sm text-muted">Loading…</p>;
+  return (
+    <div className="space-y-5">
+      <p className="text-sm text-muted">
+        Values saved here are stored encrypted and take priority over <code className="rounded bg-white px-1">.env.local</code>. Secrets are never shown again after saving; leave a secret field empty to keep its current value.
+      </p>
+      {GROUPS.map((g) => (
+        <GroupCard key={g.id} group={g} settings={settings.filter((s) => s.group === g.id)} onSaved={setSettings} />
+      ))}
+    </div>
+  );
+}
+
+function GroupCard({ group, settings, onSaved }: { group: (typeof GROUPS)[number]; settings: Setting[]; onSaved: (s: Setting[]) => void }) {
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState<"save" | "test" | null>(null);
+
+  const dirty = Object.keys(draft).length > 0;
+  const configured = (group.required ?? []).every((k) => settings.find((s) => s.key === k)?.hasValue);
+
+  async function send(changes: Record<string, string | null>) {
+    setBusy("save");
+    setMsg(null);
+    const r = await fetch("/api/admin/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ changes }) });
+    const j = await r.json();
+    setBusy(null);
+    if (!r.ok) {
+      setErrors(j.errors ?? {});
+      setMsg({ ok: false, text: j.error ?? "Some values are not valid." });
+      return false;
+    }
+    setErrors({});
+    setDraft({});
+    onSaved(j);
+    setMsg({ ok: true, text: "Saved. Changes apply right away." });
+    return true;
+  }
+
+  async function test() {
+    if (!group.test) return;
+    if (dirty && !(await send(draft))) return;
+    setBusy("test");
+    const r = await fetch("/api/admin/test", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: group.test }) });
+    setMsg(await r.json().then((j) => ({ ok: j.ok, text: j.message ?? j.error })));
+    setBusy(null);
+  }
+
+  return (
+    <section className="rounded-2xl border border-line bg-white p-5 shadow-sm">
+      <div className="flex items-start gap-3">
+        {group.icon}
+        <div className="min-w-0 flex-1">
+          <h2 className="font-semibold">{group.title}</h2>
+          <p className="text-sm text-muted">{group.desc}</p>
+        </div>
+        {group.test && (
+          <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${configured ? "bg-emerald-50 text-emerald-700" : "bg-gray-100 text-muted"}`}>{configured ? "Configured" : "Not set"}</span>
+        )}
+      </div>
+
+      <form onSubmit={(e) => { e.preventDefault(); void send(draft); }} className="mt-4 grid gap-4 sm:grid-cols-2">
+        {settings.map((s) => (
+          <label key={s.key} className="block">
+            <span className="mb-1 flex items-center gap-2 text-sm font-medium">
+              {s.label}
+              <SourceTag s={s} onClear={() => void send({ [s.key]: null })} />
+            </span>
+            {s.options ? (
+              <select className={input} value={draft[s.key] ?? s.value ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}>
+                {!s.value && <option value="">Default</option>}
+                {s.options.map((o) => <option key={o}>{o}</option>)}
+              </select>
+            ) : (
+              <input
+                className={`${input} ${errors[s.key] ? "border-rose-400" : ""}`}
+                type={s.secret ? "password" : "text"}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={s.secret ? (s.hasValue ? `${s.value} (saved, type to replace)` : "Not set") : s.placeholder ?? ""}
+                value={draft[s.key] ?? (s.secret ? "" : s.value)}
+                onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}
+              />
+            )}
+            <span className={`mt-1 block text-xs ${errors[s.key] ? "text-rose-600" : "text-muted"}`}>{errors[s.key] ?? s.help}</span>
+          </label>
+        ))}
+
+        <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+          <button disabled={!dirty || !!busy} className="rounded-lg bg-ink px-4 py-2 text-sm font-semibold text-white disabled:opacity-40">{busy === "save" ? "Saving…" : "Save"}</button>
+          {group.test && (
+            <button type="button" onClick={() => void test()} disabled={!!busy} className="rounded-lg border border-line px-4 py-2 text-sm font-medium hover:bg-paper disabled:opacity-40">
+              {busy === "test" ? "Testing…" : dirty ? "Save & test" : "Test connection"}
+            </button>
+          )}
+          {dirty && <button type="button" onClick={() => { setDraft({}); setErrors({}); }} className="px-2 text-sm text-muted hover:text-ink">Discard</button>}
+          {msg && <span className={`text-sm ${msg.ok ? "text-emerald-700" : "text-rose-600"}`}>{msg.text}</span>}
+        </div>
+      </form>
+    </section>
+  );
+}
+
+function SourceTag({ s, onClear }: { s: Setting; onClear: () => void }) {
+  if (s.source === "env") return <span className="rounded bg-paper px-1.5 py-0.5 text-[10px] font-medium text-muted" title="Value comes from .env.local">.env</span>;
+  if (s.source === "admin")
+    return (
+      <button type="button" onClick={onClear} title="Remove the saved value and use .env.local again" className="rounded bg-messenger/10 px-1.5 py-0.5 text-[10px] font-medium text-messenger hover:bg-rose-50 hover:text-rose-600">
+        saved · reset
+      </button>
+    );
+  return null;
+}
+
+/* ---------------- Users ---------------- */
+
+function Users() {
+  const [users, setUsers] = useState<AdminUser[] | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState({ name: "", email: "", password: "", role: "member" });
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const load = useCallback(async () => setUsers(await fetch("/api/admin/users").then((r) => r.json())), []);
+  useEffect(() => void load(), [load]);
+
+  async function call(url: string, method: string, body?: object, ok?: string) {
+    setMsg(null);
+    const r = await fetch(url, { method, headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      setMsg({ ok: false, text: j.error ?? "Failed" });
+      return false;
+    }
+    if (ok) setMsg({ ok: true, text: ok });
+    await load();
+    return true;
+  }
+
+  async function add(e: React.FormEvent) {
+    e.preventDefault();
+    if (await call("/api/admin/users", "POST", form, `Added ${form.email}. Share the password with them; they can change it in Settings.`)) {
+      setForm({ name: "", email: "", password: "", role: "member" });
+      setAdding(false);
+    }
+  }
+
+  async function resetPassword(u: AdminUser) {
+    const pw = prompt(`New password for ${u.email} (8+ characters). They will be signed out everywhere.`);
+    if (pw) await call(`/api/admin/users/${u.id}`, "PATCH", { password: pw }, `Password changed for ${u.email}.`);
+  }
+
+  async function remove(u: AdminUser) {
+    if (confirm(`Delete ${u.email}? They won't be able to sign in any more. Chats are not affected.`)) await call(`/api/admin/users/${u.id}`, "DELETE", undefined, `Deleted ${u.email}.`);
+  }
+
+  if (!users) return <p className="text-sm text-muted">Loading…</p>;
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm text-muted">Everyone here shares the same inbox. <b>Admins</b> can also manage API apps, connected accounts and users.</p>
+        {!adding && <button onClick={() => { setAdding(true); setMsg(null); }} className="shrink-0 rounded-lg bg-ink px-3 py-2 text-sm font-semibold text-white">Add user</button>}
+      </div>
+
+      {msg && <p className={`rounded-lg px-3 py-2 text-sm ${msg.ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>{msg.text}</p>}
+
+      {adding && (
+        <form onSubmit={add} className="grid gap-3 rounded-2xl border border-line bg-white p-5 shadow-sm sm:grid-cols-2">
+          <input className={input} placeholder="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+          <input className={input} type="email" required placeholder="Email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} autoComplete="off" />
+          <input className={input} type="password" required minLength={8} placeholder="Temporary password (8+ characters)" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="new-password" />
+          <select className={input} value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+            <option value="member">Member: inbox only</option>
+            <option value="admin">Admin: full access</option>
+          </select>
+          <div className="flex gap-2 sm:col-span-2">
+            <button className="rounded-lg bg-ink px-4 py-2 text-sm font-semibold text-white">Create user</button>
+            <button type="button" onClick={() => setAdding(false)} className="px-2 text-sm text-muted hover:text-ink">Cancel</button>
+          </div>
+        </form>
+      )}
+
+      <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line bg-white shadow-sm">
+        {users.map((u) => (
+          <li key={u.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
+            <UserAvatar name={u.name} src={u.avatarUrl} className="size-9 text-xs" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-semibold">{u.name} {u.you && <span className="font-normal text-muted">(you)</span>}</div>
+              <div className="truncate text-xs text-muted">{u.email} · added {new Date(u.createdAt).toLocaleDateString()}</div>
+            </div>
+            <select
+              value={u.role}
+              disabled={u.you}
+              title={u.you ? "You can't change your own role" : "Role"}
+              onChange={(e) => void call(`/api/admin/users/${u.id}`, "PATCH", { role: e.target.value }, `${u.email} is now ${e.target.value === "admin" ? "an admin" : "a member"}.`)}
+              className="rounded-lg border border-line bg-white px-2 py-1.5 text-xs disabled:opacity-60"
+            >
+              <option value="member">Member</option>
+              <option value="admin">Admin</option>
+            </select>
+            {!u.you && (
+              <>
+                <button onClick={() => void resetPassword(u)} className="rounded-lg px-2 py-1.5 text-xs text-muted hover:bg-paper hover:text-ink">Reset password</button>
+                <button onClick={() => void remove(u)} className="rounded-lg px-2 py-1.5 text-xs text-rose-600 hover:bg-rose-50">Delete</button>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}

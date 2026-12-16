@@ -1,0 +1,20 @@
+import { requireUser } from "@/lib/auth";
+import { clearDemo, demoEnabled, simulateIncoming } from "@/lib/demo";
+import type { Platform } from "@/lib/types";
+
+/** POST {platform}: fake an incoming message in a sample chat. DELETE: remove sample chats. */
+export async function POST(req: Request) {
+  const auth = await requireUser();
+  if (auth instanceof Response) return auth;
+  if (!demoEnabled()) return Response.json({ error: "Demo mode is off" }, { status: 403 });
+  const { platform } = (await req.json().catch(() => ({}))) as { platform?: Platform };
+  const r = simulateIncoming(platform === "messenger" ? "messenger" : "telegram");
+  return r ? Response.json(r) : Response.json({ error: "No sample chats left" }, { status: 404 });
+}
+
+export async function DELETE() {
+  const auth = await requireUser();
+  if (auth instanceof Response) return auth;
+  clearDemo();
+  return Response.json({ ok: true });
+}
