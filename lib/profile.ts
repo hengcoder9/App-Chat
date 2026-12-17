@@ -1,4 +1,6 @@
 import type { User } from "./types";
+import { tr, type Lang } from "./i18n";
+import { settings } from "./i18n/settings";
 
 /*
  * Checks for the "edit my profile" form. The browser resizes photos to 256×256 JPEG before
@@ -20,16 +22,16 @@ function sniff(b: Buffer): AvatarType | null {
   return null;
 }
 
-/** Turns a `data:image/...;base64,...` URL into a stored avatar, or returns an error message. */
-export function parseAvatar(value: unknown, now: number): NonNullable<User["avatar"]> | string {
-  if (typeof value !== "string") return "The photo wasn't sent correctly.";
+/** Turns a `data:image/...;base64,...` URL into a stored avatar, or returns an error message (in `lang`). */
+export function parseAvatar(value: unknown, now: number, lang: Lang = "en"): NonNullable<User["avatar"]> | string {
+  if (typeof value !== "string") return tr(lang, settings.srv_photoNotSent);
   const m = /^data:image\/[a-z+.-]+;base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
-  if (!m) return "The photo wasn't sent correctly.";
+  if (!m) return tr(lang, settings.srv_photoNotSent);
   const bytes = Buffer.from(m[1], "base64");
-  if (bytes.length === 0) return "The photo is empty.";
-  if (bytes.length > AVATAR_MAX_BYTES) return "The photo is too large (512 KB max).";
+  if (bytes.length === 0) return tr(lang, settings.srv_photoEmpty);
+  if (bytes.length > AVATAR_MAX_BYTES) return tr(lang, settings.srv_photoTooLarge);
   const type = sniff(bytes);
-  if (!type) return "Use a JPEG, PNG or WebP photo.";
+  if (!type) return tr(lang, settings.srv_photoType);
   return { type, data: bytes.toString("base64"), at: now };
 }
 

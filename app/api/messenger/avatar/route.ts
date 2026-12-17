@@ -1,4 +1,4 @@
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { messengerAvatar, validFbId } from "@/lib/fb-avatars";
 import { canSee } from "@/lib/ownership";
 import { listPages, profilePicture } from "@/lib/platforms/messenger";
@@ -11,7 +11,7 @@ const NONE = { "cache-control": "private, max-age=600" };
 
 /** A Messenger contact's photo (for those who can see the chat). ?page=<Page id>&id=<person's page-scoped id>. */
 export async function GET(req: Request) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   const url = new URL(req.url);
   const page = url.searchParams.get("page");

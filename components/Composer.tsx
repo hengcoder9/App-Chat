@@ -4,6 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Platform } from "@/lib/types";
 import { formatBytes, formatDuration } from "./Attachments";
 import { Icon, paths, platformBg, platformName } from "./icons";
+import { useT } from "./LanguageProvider";
+import { common } from "@/lib/i18n/common";
+import { inbox } from "@/lib/i18n/inbox";
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const MAX_RECORD_SECONDS = 10 * 60;
@@ -72,6 +75,7 @@ export function Composer({
   /** Lets the chat view hand over a file dropped anywhere on it. */
   fileRef: React.RefObject<((f: File) => void) | null>;
 }) {
+  const t = useT();
   const [text, setText] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
@@ -103,10 +107,10 @@ export function Composer({
   const pick = useCallback((f: File) => {
     if (busyRef.current || recRef.current) return;
     setError(null);
-    if (f.size > MAX_BYTES) return setError(`“${f.name}” is ${formatBytes(f.size)}. Files can be up to 50 MB.`);
-    if (!f.size) return setError("That file is empty.");
+    if (f.size > MAX_BYTES) return setError(t(inbox.fileTooBig, { name: f.name, size: formatBytes(f.size) }));
+    if (!f.size) return setError(t(inbox.fileEmpty));
     setFile(f);
-  }, []);
+  }, [t]);
   useEffect(() => {
     fileRef.current = pick;
     return () => {
@@ -157,7 +161,7 @@ export function Composer({
     if (busyRef.current || recRef.current) return;
     const body = text.trim();
     if (!body && !file) return;
-    if (file && body.length > 1024) return setError("A caption can be up to 1024 characters.");
+    if (file && body.length > 1024) return setError(t(inbox.captionTooLong));
     const f = file;
     const v = f && voice?.file === f ? voice : null;
     // Clear the box first, so what's on screen is what goes out: reading a video's details takes a
@@ -188,14 +192,14 @@ export function Composer({
     if (startingRef.current || recRef.current || busyRef.current) return;
     setError(null);
     const type = recordingType();
-    if (!navigator.mediaDevices?.getUserMedia || !type) return setError("This browser can't record audio here. Voice messages need a recent browser over https or localhost.");
+    if (!navigator.mediaDevices?.getUserMedia || !type) return setError(t(inbox.cantRecordHere));
     startingRef.current = true;
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
     } catch (e) {
       const name = (e as DOMException)?.name;
-      if (mounted.current) setError(name === "NotAllowedError" ? "Microphone access is blocked. Allow it in the browser's site settings, then try again." : name === "NotFoundError" ? "No microphone found." : "Couldn't start the microphone.");
+      if (mounted.current) setError(name === "NotAllowedError" ? t(inbox.micBlocked) : name === "NotFoundError" ? t(inbox.noMic) : t(inbox.micFailed));
       return;
     } finally {
       startingRef.current = false;
@@ -216,7 +220,7 @@ export function Composer({
       recorder.start(250);
     } catch {
       release();
-      return setError("Couldn't start recording in this browser.");
+      return setError(t(inbox.recordFailed));
     }
     recRef.current = r;
     setElapsed(0);
@@ -245,8 +249,8 @@ export function Composer({
     }
     r.stream.getTracks().forEach((t) => t.stop());
     if (!sendIt || !mounted.current) return;
-    if (duration < 0.8) return setError("Too short. Tap the mic, speak, then tap send.");
-    if (!r.chunks.length) return setError("Nothing was recorded. Check your microphone and try again.");
+    if (duration < 0.8) return setError(t(inbox.tooShort));
+    if (!r.chunks.length) return setError(t(inbox.nothingRecorded));
     const type = r.recorder.mimeType || r.chunks[0]?.type || "audio/webm";
     const ext = type.includes("ogg") ? "ogg" : type.includes("mp4") ? "m4a" : "webm";
     const blob = new Blob(r.chunks, { type: type.split(";")[0] });
@@ -268,7 +272,7 @@ export function Composer({
       {error && (
         <div role="alert" className="mb-2 flex items-start gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
           <span className="flex-1">{error}</span>
-          <button onClick={() => setError(null)} aria-label="Dismiss" className="opacity-70 hover:opacity-100"><Icon d={paths.close} className="size-3.5" /></button>
+          <button onClick={() => setError(null)} aria-label={t(inbox.dismiss)} className="opacity-70 hover:opacity-100"><Icon d={paths.close} className="size-3.5" /></button>
         </div>
       )}
 
@@ -281,19 +285,19 @@ export function Composer({
             <span className="grid size-12 shrink-0 place-items-center rounded-lg bg-white text-muted"><Icon d={paths.file} /></span>
           )}
           <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-medium">{voice?.file === file ? "🎤 Voice message (not sent yet)" : file.name}</div>
+            <div className="truncate text-sm font-medium">{voice?.file === file ? t(inbox.voiceNotSent) : file.name}</div>
             <div className="text-xs text-muted">
-              {voice?.file === file ? `${formatDuration(voice.duration)} · tap send to try again` : `${formatBytes(file.size)}${text.trim() ? " · with caption" : " · add a caption below (optional)"}`}
+              {voice?.file === file ? `${formatDuration(voice.duration)} · ${t(inbox.tapSendToRetry)}` : `${formatBytes(file.size)} · ${text.trim() ? t(inbox.withCaption) : t(inbox.addCaptionBelow)}`}
             </div>
           </div>
           {!busy && (
-            <button onClick={() => { setFile(null); setVoice(null); }} aria-label="Remove file" className="rounded-lg p-1.5 text-muted hover:bg-white hover:text-ink"><Icon d={paths.close} className="size-4" /></button>
+            <button onClick={() => { setFile(null); setVoice(null); }} aria-label={t(inbox.removeFile)} className="rounded-lg p-1.5 text-muted hover:bg-white hover:text-ink"><Icon d={paths.close} className="size-4" /></button>
           )}
         </div>
       )}
 
       {busy && (
-        <div className="mb-2 h-1 overflow-hidden rounded-full bg-paper" role="progressbar" aria-label="Uploading" aria-valuenow={Math.round((progress ?? 0) * 100)}>
+        <div className="mb-2 h-1 overflow-hidden rounded-full bg-paper" role="progressbar" aria-label={t(inbox.uploading)} aria-valuenow={Math.round((progress ?? 0) * 100)}>
           <div className={`h-full ${platformBg(platform)} transition-[width]`} style={{ width: `${Math.max(4, (progress ?? 0) * 100)}%` }} />
         </div>
       )}
@@ -301,12 +305,12 @@ export function Composer({
       <div className="flex items-end gap-2">
         {rec ? (
           <div className="flex h-11 flex-1 items-center gap-3 rounded-2xl bg-rose-50 px-3">
-            <button onClick={() => void finishRecording(false)} aria-label="Cancel recording" title="Cancel" className="rounded-lg p-1.5 text-rose-600 hover:bg-rose-100">
+            <button onClick={() => void finishRecording(false)} aria-label={t(inbox.cancelRecording)} title={t(common.cancel)} className="rounded-lg p-1.5 text-rose-600 hover:bg-rose-100">
               <Icon d={paths.trash} className="size-5" />
             </button>
             <span className="size-2.5 animate-pulse rounded-full bg-rose-500" />
             <span className="font-mono text-sm text-rose-700 tabular-nums">{formatDuration(elapsed)}</span>
-            <span className="truncate text-xs text-rose-700/80">Recording… tap send when you&apos;re done</span>
+            <span className="truncate text-xs text-rose-700/80">{t(inbox.recordingHint)}</span>
           </div>
         ) : (
           <>
@@ -314,8 +318,8 @@ export function Composer({
             <button
               onClick={() => picker.current?.click()}
               disabled={busy}
-              aria-label="Attach a file or photo"
-              title="Attach a file or photo"
+              aria-label={t(inbox.attachFile)}
+              title={t(inbox.attachFile)}
               className="grid size-11 shrink-0 place-items-center rounded-full text-muted transition hover:bg-paper hover:text-ink disabled:opacity-40"
             >
               <Icon d={paths.paperclip} className="size-5" />
@@ -342,33 +346,33 @@ export function Composer({
                     void send();
                   }
                 }}
-                placeholder={file ? "Add a caption…" : `Reply via ${platformName(platform)}…`}
-                className="field-sizing-content max-h-40 w-full resize-none bg-transparent text-[14.5px] outline-none placeholder:text-muted"
+                placeholder={file ? t(inbox.addCaption) : t(inbox.replyVia, { platform: platformName(platform) })}
+                className="font-chat field-sizing-content max-h-40 w-full resize-none bg-transparent text-[14.5px] outline-none placeholder:text-muted"
               />
             </div>
           </>
         )}
 
         {rec ? (
-          <button onClick={() => void finishRecording(true)} aria-label="Send voice message" className={`grid size-11 shrink-0 place-items-center rounded-full text-white ${platformBg(platform)}`}>
+          <button onClick={() => void finishRecording(true)} aria-label={t(inbox.sendVoice)} className={`grid size-11 shrink-0 place-items-center rounded-full text-white ${platformBg(platform)}`}>
             <Icon d={paths.send} className="size-5" />
           </button>
         ) : canSend || busy ? (
-          <button onClick={() => void send()} disabled={!canSend} aria-label="Send" className={`grid size-11 shrink-0 place-items-center rounded-full text-white transition disabled:opacity-30 ${platformBg(platform)}`}>
+          <button onClick={() => void send()} disabled={!canSend} aria-label={t(common.send)} className={`grid size-11 shrink-0 place-items-center rounded-full text-white transition disabled:opacity-30 ${platformBg(platform)}`}>
             <Icon d={paths.send} className="size-5" />
           </button>
         ) : (
-          <button onClick={() => void startRecording()} aria-label="Record a voice message" title="Record a voice message" className={`grid size-11 shrink-0 place-items-center rounded-full text-white transition hover:opacity-90 ${platformBg(platform)}`}>
+          <button onClick={() => void startRecording()} aria-label={t(inbox.recordVoice)} title={t(inbox.recordVoice)} className={`grid size-11 shrink-0 place-items-center rounded-full text-white transition hover:opacity-90 ${platformBg(platform)}`}>
             <Icon d={paths.mic} className="size-5" />
           </button>
         )}
       </div>
       <p className="mt-1.5 px-1 text-[11px] text-muted pointer-coarse:hidden">
-        Enter to send · Shift+Enter for a new line · paste or drop a file to attach
-        {platform === "messenger" && !demo && " · Messenger only allows replies within 24 h of the customer's last message"}
+        {t(inbox.keyHint)}
+        {platform === "messenger" && !demo && ` · ${t(inbox.messenger24h)}`}
       </p>
       {platform === "messenger" && !demo && (
-        <p className="mt-1.5 hidden px-1 text-[11px] text-muted pointer-coarse:block">Messenger only allows replies within 24 h of the customer&apos;s last message</p>
+        <p className="mt-1.5 hidden px-1 text-[11px] text-muted pointer-coarse:block">{t(inbox.messenger24h)}</p>
       )}
       </div>
     </footer>

@@ -1,5 +1,8 @@
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { connectedAccounts, TelegramBusyError, telegramOwner, telegramProfile } from "@/lib/platforms/telegram-user";
+import { tr } from "@/lib/i18n";
+import { getLang } from "@/lib/i18n/server-lang";
+import { settings } from "@/lib/i18n/settings";
 
 export const dynamic = "force-dynamic";
 // Waits up to 15 s for the account, connects (≤20 s), reads (≤35 s) and disconnects (≤8 s).
@@ -11,16 +14,17 @@ export const maxDuration = 120;
  * connected before owners were recorded).
  */
 export async function GET() {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
+  const lang = await getLang();
   // The first connected account this user connected (or, for admins, one connected before owners were recorded).
   const accts = await connectedAccounts();
   const owners = await Promise.all(accts.map((a) => telegramOwner(a)));
   const acct = accts.find((_, i) => owners[i] === auth.id) ?? (auth.role === "admin" ? accts.find((_, i) => !owners[i]) : undefined);
-  if (!acct) return Response.json({ error: "Connect your Telegram account first (Settings → Telegram account)." }, { status: 409 });
+  if (!acct) return Response.json({ error: tr(lang, settings.srv_connectTelegramFirst) }, { status: 409 });
   try {
     const p = await telegramProfile(acct);
-    if (!p) return Response.json({ error: "Connect your Telegram account first (Settings → Telegram account)." }, { status: 409 });
+    if (!p) return Response.json({ error: tr(lang, settings.srv_connectTelegramFirst) }, { status: 409 });
     return Response.json({
       name: p.name,
       username: p.username,
@@ -30,6 +34,6 @@ export async function GET() {
   } catch (e) {
     if (e instanceof TelegramBusyError) return Response.json({ error: e.message }, { status: 503 });
     console.error("[profile] reading Telegram profile failed:", e);
-    return Response.json({ error: "Couldn't read your Telegram profile. Try again." }, { status: 502 });
+    return Response.json({ error: tr(lang, settings.srv_tgProfileFailed) }, { status: 502 });
   }
 }

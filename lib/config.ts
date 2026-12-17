@@ -1,3 +1,5 @@
+import { admin, adminSettings } from "./i18n/admin";
+import { tr, type Lang } from "./i18n";
 import { seal, unseal } from "./secure";
 import { deleteMeta, getMeta, metaWithPrefix, setMeta } from "./store";
 
@@ -19,11 +21,13 @@ export type SettingKey =
   | "MESSENGER_PAGE_ACCESS_TOKEN"
   | "MESSENGER_GRAPH_VERSION"
   | "PUBLIC_URL"
-  | "DEMO_MODE";
+  | "DEMO_MODE"
+  | "ANAJAKPAY_PROFILE_ID"
+  | "ANAJAKPAY_SECRET";
 
 export interface SettingDef {
   key: SettingKey;
-  group: "telegram-account" | "telegram-bot" | "facebook" | "app";
+  group: "telegram-account" | "telegram-bot" | "facebook" | "app" | "billing";
   label: string;
   help: string;
   secret?: boolean;
@@ -49,6 +53,9 @@ export const SETTINGS: SettingDef[] = [
 
   { key: "PUBLIC_URL", group: "app", label: "Public URL", help: "HTTPS address of this app (for webhooks and Facebook Login), e.g. an ngrok URL.", pattern: /^https?:\/\/[^\s/]+(\/[^\s]*)?$/, patternHelp: "A full URL like https://inbox.example.com", placeholder: "https://…" },
   { key: "DEMO_MODE", group: "app", label: "Sample chats", help: "Show sample conversations that reply by themselves.", options: ["true", "false"] },
+
+  { key: "ANAJAKPAY_PROFILE_ID", group: "billing", label: "Merchant profile ID", help: "The long code in your AnajakPay docs and checkout links, right after anajakpay.com/api/.", secret: true, pattern: /^[A-Za-z0-9]{16,64}$/, patternHelp: "Letters and digits only (usually 32)." },
+  { key: "ANAJAKPAY_SECRET", group: "billing", label: "Secret key", help: "AnajakPay dashboard → Settings. Signs the payment QR codes and checks payment callbacks.", secret: true, pattern: /^\S{8,200}$/, patternHelp: "At least 8 characters, no spaces." },
 ];
 
 /**
@@ -143,14 +150,17 @@ export function settingSource(key: SettingKey): "admin" | "env" | "unset" {
   return process.env[key]?.trim() ? "env" : "unset";
 }
 
-/** Saves values; `null` removes the saved value (falls back to the environment). Returns errors by key. */
-export async function updateSettings(changes: Partial<Record<SettingKey, string | null>>): Promise<Record<string, string>> {
+/**
+ * Saves values; `null` removes the saved value (falls back to the environment). Returns errors by key, in `lang`.
+ * (Labels, help lines and format errors in other languages: adminSettings in lib/i18n/admin.ts, by key.)
+ */
+export async function updateSettings(changes: Partial<Record<SettingKey, string | null>>, lang: Lang = "en"): Promise<Record<string, string>> {
   const errors: Record<string, string> = {};
   const writes: [SettingKey, string | null][] = [];
   for (const [k, raw] of Object.entries(changes)) {
     const def = SETTINGS.find((d) => d.key === k);
     if (!def) {
-      errors[k] = "Unknown setting";
+      errors[k] = tr(lang, admin.srv_unknownSetting);
       continue;
     }
     if (raw === null) {
@@ -158,9 +168,10 @@ export async function updateSettings(changes: Partial<Record<SettingKey, string 
       continue;
     }
     const v = String(raw).trim();
-    if (v && def.options && !def.options.includes(v)) errors[k] = `Must be one of: ${def.options.join(", ")}`;
-    else if (v && def.pattern && !def.pattern.test(v)) errors[k] = def.patternHelp ?? "Invalid value";
-    else if (v.length > 1000) errors[k] = "Too long";
+    const patternHelp = adminSettings[def.key]?.patternHelp;
+    if (v && def.options && !def.options.includes(v)) errors[k] = tr(lang, admin.srv_mustBeOneOf, { list: def.options.join(", ") });
+    else if (v && def.pattern && !def.pattern.test(v)) errors[k] = patternHelp ? tr(lang, patternHelp) : (def.patternHelp ?? tr(lang, admin.srv_invalidValue));
+    else if (v.length > 1000) errors[k] = tr(lang, admin.srv_tooLong);
     else writes.push([def.key, v]);
   }
   if (Object.keys(errors).length) return errors;

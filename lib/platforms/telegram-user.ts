@@ -33,6 +33,8 @@ import { avatarMissing, dropAvatar, storeAvatar, wantedAvatars } from "../tg-ava
 import { ACCOUNTS_KEY, MAIN, accountOf, acctParam, storedAccount, tgConvId, tgKeys } from "../tg-accounts";
 import type { Attachment, Conversation, PlatformStatus, TelegramAccount, TelegramLoginState, TgFolder } from "../types";
 import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads";
+import { tr } from "../i18n";
+import { platform } from "../i18n/platform";
 
 /*
  * Your own Telegram account (MTProto, via GramJS): sign in with a QR code or phone number,
@@ -114,7 +116,7 @@ const apiId = () => Number(cfg("TELEGRAM_API_ID") || 0);
 const apiHash = () => cfg("TELEGRAM_API_HASH");
 export const telegramUserAvailable = () => Boolean(apiId() && apiHash());
 
-const NOT_CONNECTED = "Your Telegram account isn't connected. Sign in again in Settings.";
+const NOT_CONNECTED = platform.tgNotConnected.en;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -154,7 +156,7 @@ function capEntityRows(client: TelegramClient) {
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms);
+    timer = setTimeout(() => reject(new Error(tr("en", platform.tgTimedOut, { what }))), ms);
   });
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
@@ -193,7 +195,7 @@ interface GramInternals {
   __closed?: boolean;
 }
 
-const CLOSED = "The Telegram connection was closed.";
+const CLOSED = platform.tgClosed.en;
 /** Telegram's data centers are 1-5; anything else would make GramJS loop forever. */
 export const validDc = (dc: unknown): dc is number => Number.isInteger(dc) && (dc as number) >= 1 && (dc as number) <= 5;
 
@@ -246,7 +248,7 @@ function guardClient(client: TelegramClient): TelegramClient {
     if (c.__closed) return rejected(new Error(CLOSED));
     // Our own data center: use the main connection. GramJS would open a second one with the same key.
     if (!dcId || dcId === c.session.dcId) return Promise.resolve(c._sender);
-    if (!validDc(dcId)) return rejected(new Error(`Telegram has no data center ${dcId}.`));
+    if (!validDc(dcId)) return rejected(new Error(tr("en", platform.tgNoDc, { dc: dcId })));
     return getSender(dcId);
   };
 
@@ -255,14 +257,14 @@ function guardClient(client: TelegramClient): TelegramClient {
   c._borrowExportedSender = (dcId, shouldReconnect, existing) => {
     const p = (async () => {
       if (c.__closed) throw new Error(CLOSED);
-      if (!validDc(dcId)) throw new Error(`Telegram has no data center ${dcId}.`);
+      if (!validDc(dcId)) throw new Error(tr("en", platform.tgNoDc, { dc: dcId }));
       if (shouldReconnect && !existing) {
         // GramJS's retry after a failed borrow: pause (so timers and I/O still run) and give up after a few.
         const n = (failures.get(dcId) ?? 0) + 1;
         failures.set(dcId, n);
         if (n > 3) {
           failures.delete(dcId);
-          throw new Error(`Couldn't reach Telegram data center ${dcId}.`);
+          throw new Error(tr("en", platform.tgCantReachDc, { dc: dcId }));
         }
         await sleep(1000);
         if (c.__closed) throw new Error(CLOSED);
@@ -310,16 +312,16 @@ async function destroyQuietly(client: TelegramClient): Promise<boolean> {
 /* ---------- errors ---------- */
 
 const FRIENDLY: Record<string, string> = {
-  PHONE_NUMBER_INVALID: "That phone number isn't valid. Use international format, e.g. +855 12 345 678.",
-  PHONE_NUMBER_BANNED: "This phone number is banned by Telegram.",
-  PHONE_NUMBER_UNOCCUPIED: "This phone number has no Telegram account. Create one in the Telegram app first.",
-  PHONE_CODE_INVALID: "Wrong code. Check the code Telegram sent you and try again.",
-  PHONE_CODE_EMPTY: "Enter the code Telegram sent you.",
-  PHONE_CODE_EXPIRED: "The code expired. Start again to get a new one.",
-  PASSWORD_HASH_INVALID: "Wrong two-step verification password.",
-  AUTH_TOKEN_EXPIRED: "The QR code expired. Start again.",
-  API_ID_INVALID: "TELEGRAM_API_ID / TELEGRAM_API_HASH are not valid.",
-  AUTH_USER_CANCEL: "Sign-in cancelled.",
+  PHONE_NUMBER_INVALID: platform.tgPhoneInvalid.en,
+  PHONE_NUMBER_BANNED: platform.tgPhoneBanned.en,
+  PHONE_NUMBER_UNOCCUPIED: platform.tgPhoneUnoccupied.en,
+  PHONE_CODE_INVALID: platform.tgCodeInvalid.en,
+  PHONE_CODE_EMPTY: platform.tgCodeEmpty.en,
+  PHONE_CODE_EXPIRED: platform.tgCodeExpired.en,
+  PASSWORD_HASH_INVALID: platform.tgPasswordInvalid.en,
+  AUTH_TOKEN_EXPIRED: platform.tgQrExpired.en,
+  API_ID_INVALID: platform.tgApiIdInvalid.en,
+  AUTH_USER_CANCEL: platform.tgCancelled.en,
 };
 const RETRY = new Set(["PHONE_CODE_INVALID", "PHONE_CODE_EMPTY", "PASSWORD_HASH_INVALID"]);
 /** Telegram answers that mean the stored session is dead for good: sign in again. */
@@ -340,14 +342,14 @@ function floodSeconds(err: unknown): number | null {
 }
 function friendly(err: unknown) {
   const s = floodSeconds(err);
-  if (s != null) return `Telegram asks to wait ${s > 90 ? Math.ceil(s / 60) + " min" : s + " s"} before trying again.`;
+  if (s != null) return s > 90 ? tr("en", platform.tgWaitMin, { n: Math.ceil(s / 60) }) : tr("en", platform.tgWaitSec, { n: s });
   const code = errCode(err);
   return FRIENDLY[code] ?? code;
 }
 
 /** Thrown when another instance is using the Telegram account and didn't finish in time. */
 export class TelegramBusyError extends LeaseBusyError {
-  constructor(message = "Telegram is busy with another request. Try again in a moment.") {
+  constructor(message: string = platform.tgBusy.en) {
     super("telegram");
     this.name = "TelegramBusyError";
     this.message = message;
@@ -371,8 +373,8 @@ async function noteError(err: unknown, acct: string, sealed: string | undefined)
     await setMeta(
       K.error,
       code === "AUTH_KEY_DUPLICATED"
-        ? "Telegram ended this app's session because it was used from two places at once. Sign in again."
-        : "The Telegram session was ended (signed out from another device). Sign in again.",
+        ? platform.tgSessionDuplicated.en
+        : platform.tgSessionEnded.en,
     );
     console.error("[telegram account] session ended by Telegram:", code);
     await publish({ type: "reset" });
@@ -466,7 +468,7 @@ function openShared(acct: string, waitMs: number): Shared {
       if (!held) return;
       held = false;
       console.error("[telegram account] lost the Telegram lease:", why);
-      markLost(new Error("Lost hold of the Telegram connection. Try again."));
+      markLost(new Error(platform.tgLost.en));
       close();
     };
     const renew = setInterval(() => {
@@ -494,7 +496,7 @@ function openShared(acct: string, waitMs: number): Shared {
       let settled = false;
       try {
         const connecting = client.connect().finally(() => (settled = true));
-        if (!(await withTimeout(connecting, CONNECT_MS, "Connecting to Telegram"))) throw new Error("Couldn't reach Telegram. Try again in a moment.");
+        if (!(await withTimeout(connecting, CONNECT_MS, "Connecting to Telegram"))) throw new Error(platform.tgCantReach.en);
         markReady(client);
         await closeSignal;
       } finally {
@@ -529,7 +531,7 @@ async function withTelegram<T>(
     let s = sharedBy[acct];
     if (!s) {
       // Stopping: the connections are being closed and their leases released; don't open another.
-      if (shuttingDown()) throw new Error("The server is restarting. Try again in a moment.");
+      if (shuttingDown()) throw new Error(platform.tgRestarting.en);
       s = sharedBy[acct] = openShared(acct, Math.max(0, deadline - Date.now()));
       closingBy[acct] = s.closed;
     }
@@ -608,7 +610,7 @@ async function resolvePeer(client: TelegramClient, acct: string, peerId: string)
   for (const d of await client.getDialogs({ limit: 200 })) if (d.id && d.entity) await rememberPeer(acct, d.id.toString(), d.entity, known);
   const again = await savedPeer(acct, peerId);
   if (again) return again;
-  throw new Error("Telegram doesn't let this account message that person yet. Open the chat once in the Telegram app, then try again.");
+  throw new Error(platform.tgCantMessage.en);
 }
 
 /* ---------- chat names and photos ---------- */
@@ -1305,7 +1307,7 @@ async function runLive(acct: string) {
             else {
               downSince ??= Date.now();
               // GramJS gave up reconnecting: let go (a later poll opens a fresh connection) instead of holding a dead one.
-              if (Date.now() - downSince > LIVE_DOWN_MS) throw new Error("The live Telegram connection dropped.");
+              if (Date.now() - downSince > LIVE_DOWN_MS) throw new Error(platform.tgLiveDropped.en);
             }
             if (Date.now() - checked >= 15_000) {
               checked = Date.now();
@@ -1714,11 +1716,11 @@ export async function logoutTelegramUser(acct: string): Promise<void> {
         { waitMs: 25_000, timeoutMs: 10_000, what: "Signing out" },
       );
     } catch (e) {
-      if (e instanceof LeaseBusyError) throw new TelegramBusyError("Telegram is busy with another request, so you weren't signed out. Try again in a moment.");
+      if (e instanceof LeaseBusyError) throw new TelegramBusyError(platform.tgBusySignOut.en);
       // A session Telegram already ended was removed by noteError: nothing left to sign out.
       if (await hasSession(acct)) {
         console.error(`[telegram account ${acct}] sign-out failed:`, errWhere(e));
-        throw new Error("Couldn't reach Telegram to sign out, so nothing was changed. Try again in a moment.");
+        throw new Error(platform.tgCantReachSignOut.en);
       }
     }
   }
@@ -1845,7 +1847,7 @@ async function lockLogin<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await withLease("telegram-login-doc", fn, { ttlMs: 15_000, waitMs: 10_000, owner: randomUUID() });
   } catch (e) {
-    if (e instanceof LeaseBusyError) throw new Error("Telegram sign-in is busy. Try again in a moment.");
+    if (e instanceof LeaseBusyError) throw new Error(platform.tgSignInBusy.en);
     throw e;
   }
 }
@@ -1875,7 +1877,7 @@ const b64 = (b: Buffer) => Buffer.from(b).toString("base64url");
 /** Connects with a sign-in session (empty = a new key), runs one step, always disconnects. */
 async function withLoginClient<T>(sealed: string | undefined, fn: (client: TelegramClient) => Promise<T>): Promise<T> {
   const session = sealed ? unseal(sealed) : "";
-  if (session == null) throw new Error("This sign-in expired. Start again.");
+  if (session == null) throw new Error(platform.tgSignInExpired.en);
   const client = newClient(session);
   try {
     await withTimeout(client.connect(), CONNECT_MS, "Connecting to Telegram");
@@ -1963,7 +1965,7 @@ export async function backfillTelegramOwners(ownerId: string): Promise<void> {
   });
 }
 
-const TAKEN = "This Telegram account is already connected here by someone else. Ask them or an admin to sign it out first.";
+const TAKEN = platform.tgTaken.en;
 
 /** Stores the new session (after its sign-in connection is closed) and ends the sign-in. */
 async function complete(doc: LoginDoc): Promise<TelegramLoginState> {
@@ -2053,7 +2055,7 @@ async function checkQr(doc: LoginDoc): Promise<TelegramLoginState> {
 
 /** ownerId: the app user signing in; recorded as the account's owner once sign-in succeeds. */
 export async function beginLogin(method: "qr" | "phone", phone: string | undefined, ownerId: string): Promise<TelegramLoginState> {
-  if (!telegramUserAvailable()) throw new Error("Set TELEGRAM_API_ID and TELEGRAM_API_HASH in Admin → API apps first.");
+  if (!telegramUserAvailable()) throw new Error(platform.tgApiNotSet.en);
   if (method === "phone" && !/^\+?[\d\s()-]{6,20}$/.test(phone ?? "")) throw new Error(FRIENDLY.PHONE_NUMBER_INVALID);
   // Ends any earlier attempt: its late results no longer match a stored run.
   await lockLogin(() => kvDel(loginKey(ownerId)));
@@ -2063,12 +2065,12 @@ export async function beginLogin(method: "qr" | "phone", phone: string | undefin
     const base = { run, method, phone: method === "phone" ? cleanPhone : undefined, ownerId };
     if (method === "qr") {
       const t = await exportToken(client);
-      if (!(t instanceof Api.auth.LoginToken)) throw new Error("Telegram answered unexpectedly. Try again.");
+      if (!(t instanceof Api.auth.LoginToken)) throw new Error(platform.tgUnexpected.en);
       return { ...base, step: "qr", session: sessionOf(client), qrToken: b64(t.token), qrExpires: t.expires * 1000 };
     }
     // invoke moves to the phone's data center by itself (PHONE_MIGRATE); the session is saved after that.
     const sent = await client.invoke(new Api.auth.SendCode({ phoneNumber: cleanPhone!, apiId: apiId(), apiHash: apiHash(), settings: new Api.CodeSettings({}) }));
-    if (!(sent instanceof Api.auth.SentCode)) throw new Error("Telegram answered unexpectedly. Try again.");
+    if (!(sent instanceof Api.auth.SentCode)) throw new Error(platform.tgUnexpected.en);
     return { ...base, step: "code", session: sessionOf(client), phoneCodeHash: sent.phoneCodeHash };
   }).catch((e) => {
     console.error("[telegram account] sign-in start failed:", errWhere(e));
@@ -2080,7 +2082,7 @@ export async function beginLogin(method: "qr" | "phone", phone: string | undefin
 
 export async function submitLogin(owner: string, kind: "code" | "password", value: string): Promise<TelegramLoginState> {
   const doc = await readLogin(owner);
-  if (!doc || doc.step !== kind) throw new Error("Telegram isn't waiting for that right now.");
+  if (!doc || doc.step !== kind) throw new Error(platform.tgNotWaiting.en);
   const next = await withLoginClient(doc.session, async (client): Promise<LoginDoc> => {
     try {
       const auth =

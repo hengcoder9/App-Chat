@@ -1,9 +1,14 @@
-/** The Khmer fonts the app offers (loaded in app/layout.tsx, switched by data-khmer-font in app/globals.css). */
+import { settings } from "@/lib/i18n/settings";
+
+/**
+ * The Khmer fonts the app offers (loaded in app/layout.tsx, switched by data-khmer-font in app/globals.css).
+ * `note` is a translation entry: show it with t(f.note). Font names are not translated.
+ */
 export const KHMER_FONTS = [
-  { id: "kantumruy", name: "Kantumruy Pro", note: "Modern, clean (default)" },
-  { id: "noto", name: "Noto Sans Khmer", note: "Plain, very readable" },
-  { id: "hanuman", name: "Hanuman", note: "Classic, with serifs" },
-  { id: "koh", name: "Koh Santepheap", note: "Traditional style" },
+  { id: "kantumruy", name: "Kantumruy Pro", note: settings.fontNoteKantumruy },
+  { id: "noto", name: "Noto Sans Khmer", note: settings.fontNoteNoto },
+  { id: "hanuman", name: "Hanuman", note: settings.fontNoteHanuman },
+  { id: "koh", name: "Koh Santepheap", note: settings.fontNoteKoh },
 ] as const;
 
 export type KhmerFontId = (typeof KHMER_FONTS)[number]["id"];

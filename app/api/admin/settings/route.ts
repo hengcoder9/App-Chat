@@ -1,19 +1,23 @@
 import { requireAdmin } from "@/lib/auth";
 import { SETTINGS, cfg, mask, settingSource, updateSettings, type SettingKey } from "@/lib/config";
 import { seedDemo } from "@/lib/demo";
+import { admin, adminSettings } from "@/lib/i18n/admin";
+import { getLang } from "@/lib/i18n/server-lang";
+import { tr, type Lang } from "@/lib/i18n";
 import { resetMessengerStatus } from "@/lib/platforms/messenger";
 import { setupTelegramBot } from "@/lib/platforms/telegram";
 
 export const dynamic = "force-dynamic";
 
-function list() {
+function list(lang: Lang) {
   return SETTINGS.map((d) => {
     const value = cfg(d.key);
+    const text = adminSettings[d.key];
     return {
       key: d.key,
       group: d.group,
-      label: d.label,
-      help: d.help,
+      label: text ? tr(lang, text.label) : d.label,
+      help: text ? tr(lang, text.help) : d.help,
       secret: Boolean(d.secret),
       options: d.options,
       placeholder: d.placeholder,
@@ -28,17 +32,18 @@ function list() {
 export async function GET() {
   const auth = await requireAdmin();
   if (auth instanceof Response) return auth;
-  return Response.json(list());
+  return Response.json(list(await getLang()));
 }
 
 /** Body: { changes: { KEY: "new value" | null } }. null = remove the saved value (use .env.local). */
 export async function PUT(req: Request) {
   const auth = await requireAdmin();
   if (auth instanceof Response) return auth;
+  const lang = await getLang();
   const { changes } = (await req.json().catch(() => ({}))) as { changes?: Partial<Record<SettingKey, string | null>> };
-  if (!changes || typeof changes !== "object") return Response.json({ error: "Nothing to save" }, { status: 400 });
+  if (!changes || typeof changes !== "object") return Response.json({ error: tr(lang, admin.srv_nothingToSave) }, { status: 400 });
 
-  const errors = await updateSettings(changes);
+  const errors = await updateSettings(changes, lang);
   if (Object.keys(errors).length) return Response.json({ errors }, { status: 400 });
 
   const keys = Object.keys(changes);
@@ -48,5 +53,5 @@ export async function PUT(req: Request) {
   }
   if (keys.some((k) => k.startsWith("MESSENGER_"))) resetMessengerStatus();
   if (keys.includes("DEMO_MODE")) await seedDemo();
-  return Response.json(list());
+  return Response.json(list(lang));
 }

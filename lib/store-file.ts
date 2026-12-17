@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { applyConversationChange, type Driver } from "./store-types";
-import type { Conversation, InboxEvent, Message, User } from "./types";
+import type { Conversation, InboxEvent, Message, Payment, Subscription, User } from "./types";
 
 /*
  * JSON-file driver: data/db.json, kept in memory and written 150 ms after a change.
@@ -15,6 +15,8 @@ interface DB {
   messages: Record<string, Message[]>;
   meta: Record<string, string | number>;
   users: Record<string, User>;
+  subscriptions: Record<string, Subscription>;
+  payments: Record<string, Payment>;
 }
 
 const FILE = path.join(process.cwd(), "data", "db.json");
@@ -33,10 +35,17 @@ const st: FileState = (g.__fileStore ??= { kv: new Map(), events: [], seq: 0 });
 
 function load(): DB {
   if (st.db) return st.db;
-  let db: DB = { conversations: {}, messages: {}, meta: {}, users: {} };
+  let db: DB = { conversations: {}, messages: {}, meta: {}, users: {}, subscriptions: {}, payments: {} };
   try {
     const raw = JSON.parse(fs.readFileSync(FILE, "utf8"));
-    db = { conversations: raw.conversations ?? {}, messages: raw.messages ?? {}, meta: raw.meta ?? {}, users: raw.users ?? {} };
+    db = {
+      conversations: raw.conversations ?? {},
+      messages: raw.messages ?? {},
+      meta: raw.meta ?? {},
+      users: raw.users ?? {},
+      subscriptions: raw.subscriptions ?? {},
+      payments: raw.payments ?? {},
+    };
   } catch {
     /* first run */
   }
@@ -223,6 +232,42 @@ export const fileDriver: Driver = {
   async deleteUser(id) {
     delete load().users[id];
     save();
+  },
+
+  async getSubscription(userId) {
+    return copy(load().subscriptions[userId]);
+  },
+  async listSubscriptions() {
+    return copy(Object.values(load().subscriptions));
+  },
+  async addSubscriptionIfMissing(sub) {
+    // Synchronous between the check and the write, so nothing else in this process can interleave.
+    const db = load();
+    if (!db.subscriptions[sub.userId]) {
+      db.subscriptions[sub.userId] = copy(sub);
+      save();
+    }
+    return copy(db.subscriptions[sub.userId]);
+  },
+  async putSubscription(sub) {
+    load().subscriptions[sub.userId] = copy(sub);
+    save();
+  },
+  async deleteSubscription(userId) {
+    delete load().subscriptions[userId];
+    save();
+  },
+
+  async getPayment(id) {
+    return copy(load().payments[id]);
+  },
+  async putPayment(p) {
+    load().payments[p.id] = copy(p);
+    save();
+  },
+  async listPayments(limit, userId) {
+    const all = Object.values(load().payments).filter((p) => !userId || p.userId === userId);
+    return copy(all.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit));
   },
 
   async kvGet<T>(key: string) {

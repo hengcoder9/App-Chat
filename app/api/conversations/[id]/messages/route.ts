@@ -1,4 +1,4 @@
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { deleteFile, readFile, usingBlob } from "@/lib/files";
 import { webmOpusToOgg } from "@/lib/ogg";
 import { canSee, notFound } from "@/lib/ownership";
@@ -8,6 +8,10 @@ import { MAIN } from "@/lib/tg-accounts";
 import { getConversation, listMessages } from "@/lib/store";
 import { INCOMING_PATH, MAX_UPLOAD_BYTES, cleanFileName, type OutgoingFile } from "@/lib/uploads";
 import type { Message } from "@/lib/types";
+import { tr, type Lang } from "@/lib/i18n";
+import { getLang } from "@/lib/i18n/server-lang";
+import { inbox } from "@/lib/i18n/inbox";
+import { trPlatform } from "@/lib/i18n/platform";
 
 export const dynamic = "force-dynamic";
 // Sending a large file to Telegram or Facebook can take a while (waiting for the Telegram connection,
@@ -19,16 +23,19 @@ type Ctx = { params: Promise<{ id: string }> };
 const bad = (error: string, status = 400) => Response.json({ error }, { status });
 
 export async function GET(_req: Request, ctx: Ctx) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   const id = decodeURIComponent((await ctx.params).id);
   const conv = await getConversation(id);
   if (!conv || !(await canSee(auth, conv))) return notFound();
+  const lang = await getLang();
+  // A failed message keeps its (English) error: shown in the reader's language.
+  const localized = (m: Message): Message => (m.error ? { ...m, error: trPlatform(lang, m.error) } : m);
   if (conv.platform === "telegram" && conv.source === "user") {
     await loadHistory(conv).catch((e) => console.error("[telegram account] history:", (e as Error).message));
-    return Response.json((await listMessages(id)).map(withMediaLinks));
+    return Response.json((await listMessages(id)).map(withMediaLinks).map(localized));
   }
-  return Response.json(await listMessages(id));
+  return Response.json((await listMessages(id)).map(localized));
 }
 
 /** Messages saved before media links existed (so before there could be more than one account, "main"): point their files at the Telegram media route. */
@@ -47,7 +54,6 @@ function withMediaLinks(m: Message): Message {
 
 /** Vercel turns away request bodies over 4.5 MB, so there bigger files go through Blob storage. */
 const FORM_LIMIT_ON_BLOB = 4 * 1024 * 1024;
-const TOO_BIG = "Files can be up to 50 MB.";
 
 /** A file the browser already put in Blob storage (see /api/uploads). */
 interface UploadRef {
@@ -91,26 +97,29 @@ function clientIdOf(v: unknown): string | undefined {
  * Answers { message, conversation }, or { error }.
  */
 export async function POST(req: Request, ctx: Ctx) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   const id = decodeURIComponent((await ctx.params).id);
+  const lang = await getLang();
+  const TOO_BIG = tr(lang, inbox.srv_tooBig);
   // Someone else's chat answers as if it didn't exist. (A Blob upload for it expires by itself.)
   const conv = await getConversation(id);
-  if (!conv || !(await canSee(auth, conv))) return Response.json({ error: "Conversation not found" }, { status: 404 });
+  if (!conv || !(await canSee(auth, conv))) return Response.json({ error: tr(lang, inbox.srv_conversationNotFound) }, { status: 404 });
 
   if ((req.headers.get("content-type") ?? "").startsWith("multipart/form-data")) {
     const declared = Number(req.headers.get("content-length") ?? 0);
-    if (usingBlob() && declared > FORM_LIMIT_ON_BLOB) return bad("That file is too large to send this way. Reload the page and try again.", 413);
+    if (usingBlob() && declared > FORM_LIMIT_ON_BLOB) return bad(tr(lang, inbox.srv_tooLargeThisWay), 413);
     if (declared > MAX_UPLOAD_BYTES + 64 * 1024) return bad(TOO_BIG, 413);
     const form = await req.formData().catch(() => null);
-    if (!form) return bad("The upload didn't arrive completely. Try again.");
+    if (!form) return bad(tr(lang, inbox.srv_uploadIncomplete));
     const text = String(form.get("text") ?? "").trim();
     const f = form.get("file");
     let file: OutgoingFile | undefined;
     if (f instanceof File) {
-      if (!f.size) return bad("That file is empty.");
+      if (!f.size) return bad(tr(lang, inbox.srv_fileEmpty));
       if (f.size > MAX_UPLOAD_BYTES) return bad(TOO_BIG, 413);
       const prepared = prepareFile(
+        lang,
         { data: Buffer.from(await f.arrayBuffer()), name: f.name, mime: f.type },
         form.get("voice") === "1",
         Number(form.get("duration")),
@@ -120,49 +129,52 @@ export async function POST(req: Request, ctx: Ctx) {
       if (typeof prepared === "string") return bad(prepared);
       file = prepared;
     }
-    return send(id, auth.id, text, file, clientIdOf(form.get("clientId")));
+    return send(lang, id, auth.id, text, file, clientIdOf(form.get("clientId")));
   }
 
   const b = (await req.json().catch(() => ({}))) as { text?: unknown; upload?: unknown; clientId?: unknown };
   const text = typeof b.text === "string" ? b.text.trim() : "";
   const clientId = clientIdOf(b.clientId);
-  if (b.upload === undefined || b.upload === null) return send(id, auth.id, text, undefined, clientId);
+  if (b.upload === undefined || b.upload === null) return send(lang, id, auth.id, text, undefined, clientId);
 
-  if (!usingBlob()) return bad("File uploads go through the message form here.");
-  if (!validUpload(b.upload)) return bad("The upload wasn't described correctly. Try again.");
+  if (!usingBlob()) return bad(tr(lang, inbox.srv_useMessageForm));
+  if (!validUpload(b.upload)) return bad(tr(lang, inbox.srv_uploadBadDescription));
   const u = b.upload;
   // The incoming copy is only needed for this send (a copy is kept under uploads/), so it goes either way.
   try {
     if (u.size > MAX_UPLOAD_BYTES) return bad(TOO_BIG, 413);
     const data = await readFile(u.pathname);
-    if (!data) return bad("The upload wasn't found. Try sending the file again.");
-    if (!data.length) return bad("That file is empty.");
+    if (!data) return bad(tr(lang, inbox.srv_uploadNotFound));
+    if (!data.length) return bad(tr(lang, inbox.srv_fileEmpty));
     if (data.length > MAX_UPLOAD_BYTES) return bad(TOO_BIG, 413);
-    const prepared = prepareFile({ data, name: u.name, mime: u.mime }, u.voice === true, Number(u.duration), Number(u.width), Number(u.height));
+    const prepared = prepareFile(lang, { data, name: u.name, mime: u.mime }, u.voice === true, Number(u.duration), Number(u.width), Number(u.height));
     if (typeof prepared === "string") return bad(prepared);
-    return await send(id, auth.id, text, prepared, clientId);
+    return await send(lang, id, auth.id, text, prepared, clientId);
   } finally {
     await deleteFile(u.pathname);
   }
 }
 
 /** `by`: the app user sending (recorded on a sent file, see /api/files/[id]). */
-async function send(id: string, by: string, text: string, file?: OutgoingFile, clientId?: string): Promise<Response> {
-  if (!text && !file) return bad("Message is empty");
-  if (text.length > 4000) return bad("Message is too long (4000 max)");
-  if (file && text.length > 1024) return bad("A caption can be up to 1024 characters.");
+async function send(lang: Lang, id: string, by: string, text: string, file?: OutgoingFile, clientId?: string): Promise<Response> {
+  if (!text && !file) return bad(tr(lang, inbox.srv_messageEmpty));
+  if (text.length > 4000) return bad(tr(lang, inbox.srv_messageTooLong));
+  if (file && text.length > 1024) return bad(tr(lang, inbox.srv_captionTooLong));
   try {
     return Response.json(await sendToConversation(id, text, file, { clientId, by }));
   } catch (e) {
     const msg = (e as Error).message;
-    return bad(msg, msg === "Conversation not found" ? 404 : msg === "This message is already being sent." ? 409 : 500);
+    // The two errors of lib/send.ts the status depends on are translated here; known platform errors by trPlatform.
+    if (msg === "Conversation not found") return bad(tr(lang, inbox.srv_conversationNotFound), 404);
+    if (msg === "This message is already being sent.") return bad(tr(lang, inbox.srv_alreadySending), 409);
+    return bad(trPlatform(lang, msg), 500);
   }
 }
 
 /** A positive number up to max, or undefined. */
 const upTo = (n: number, max: number) => (Number.isFinite(n) && n > 0 && n <= max ? n : undefined);
 
-function prepareFile(f: { data: Buffer; name: string; mime: string }, voice: boolean, duration: number, width: number, height: number): OutgoingFile | string {
+function prepareFile(lang: Lang, f: { data: Buffer; name: string; mime: string }, voice: boolean, duration: number, width: number, height: number): OutgoingFile | string {
   const data = f.data;
   const mime = (f.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
   const seconds = Number.isFinite(duration) && duration > 0 ? Math.min(duration, voice ? 3600 : 24 * 3600) : undefined;
@@ -176,10 +188,10 @@ function prepareFile(f: { data: Buffer; name: string; mime: string }, voice: boo
   // Voice messages: Telegram wants Ogg/Opus. Chrome/Edge record WebM/Opus, which is repackaged here.
   if (mime === "audio/webm" || mime === "video/webm") {
     const ogg = webmOpusToOgg(data);
-    if (!ogg) return "Couldn't read the recording. Try again.";
+    if (!ogg) return tr(lang, inbox.srv_recordingUnreadable);
     return { data: ogg.ogg, name: "voice.ogg", mime: "audio/ogg", voice: true, duration: seconds ?? ogg.duration };
   }
   if (mime === "audio/ogg") return { data, name: "voice.ogg", mime, voice: true, duration: seconds };
   if (mime === "audio/mp4" || mime === "audio/x-m4a" || mime === "audio/aac") return { data, name: "voice.m4a", mime: "audio/mp4", voice: true, duration: seconds };
-  return "This browser recorded audio in a format that can't be sent. Try Chrome, Edge or Firefox.";
+  return tr(lang, inbox.srv_recordingFormat);
 }

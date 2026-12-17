@@ -1,11 +1,19 @@
 import type { MetadataRoute } from "next";
+import { tr } from "@/lib/i18n";
+import { common } from "@/lib/i18n/common";
+import { getLang } from "@/lib/i18n/server-lang";
 
-/** Web app manifest: "Add to Home Screen" uses this name, colours and the logo (public/icons, made by scripts/make-icons.cjs). */
-export default function manifest(): MetadataRoute.Manifest {
+/**
+ * Web app manifest: "Add to Home Screen" uses this name, colours and the logo (public/icons, made by scripts/make-icons.cjs).
+ * Name and description follow the chating_lang cookie (the browser sends it with the manifest request).
+ */
+export default async function manifest(): Promise<MetadataRoute.Manifest> {
+  const lang = await getLang();
   return {
-    name: "Chating — one inbox for Messenger & Telegram",
+    name: tr(lang, common.metaTitle),
     short_name: "Chating",
-    description: "Read and reply to Facebook Messenger and Telegram chats in one place.",
+    description: tr(lang, common.metaDescription),
+    lang,
     id: "/",
     start_url: "/",
     scope: "/",

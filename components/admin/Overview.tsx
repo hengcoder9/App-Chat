@@ -2,28 +2,34 @@
 
 import { Icon, MessengerIcon, TelegramIcon, paths } from "../icons";
 import { UserAvatar } from "../UserAvatar";
+import { BillingSetupNote } from "./Billing";
 import { connectionsSummary, messengerHealth, telegramAccountsHealth, telegramBotHealth, type Health } from "./health";
-import { Dot, ErrorLine, SectionHeader, SectionLink, Skeleton, StatusPill, ago, btn, card, mb, num, ring, type Resource, type Section, type Summary } from "./shared";
+import { useLang, useT } from "../LanguageProvider";
+import { admin as A } from "@/lib/i18n/admin";
+import { common } from "@/lib/i18n/common";
+import { formatDate } from "@/lib/i18n";
+import { Dot, ErrorLine, SectionHeader, SectionLink, Skeleton, StatusPill, ago, btn, card, mb, ring, useNum, type Resource, type Section, type Summary } from "./shared";
 
 /** At a glance: each connection, the users and what's stored, with a link to where each is managed. */
 export function Overview({ summary }: { summary: Summary }) {
+  const t = useT();
   const { status, users, data } = summary;
   const s = status.data;
   // The storage count can be slow (it counts every message): it never holds up re-checking the connections.
   // Its card shows its own progress.
   const busy = status.loading || users.loading;
-  const conn = s ? connectionsSummary(s) : null;
-  const problems = s ? [telegramAccountsHealth(s), telegramBotHealth(s), messengerHealth(s)].map((h, i) => ({ h, name: ["Telegram accounts", "Telegram bot", "Facebook Messenger"][i]! })).filter((x) => x.h.tone === "bad" || x.h.tone === "warn") : [];
+  const conn = s ? connectionsSummary(s, t) : null;
+  const problems = s ? [telegramAccountsHealth(s, t), telegramBotHealth(s, t), messengerHealth(s, t)].map((h, i) => ({ h, name: [t(A.tgAccounts), t(A.tgBot), "Facebook Messenger"][i]! })).filter((x) => x.h.tone === "bad" || x.h.tone === "warn") : [];
 
   return (
     <div>
       <SectionHeader
-        title="Overview"
-        desc="How each connection is doing, who has access, and what's stored."
+        title={t(A.navOverview)}
+        desc={t(A.overviewDesc)}
         actions={
           <button type="button" className={btn.secondary} disabled={busy} onClick={() => void Promise.all([status.reload(), users.reload(), data.loading ? undefined : data.reload()])}>
             <Icon d={paths.refresh} className={`size-4 ${busy ? "animate-spin" : ""}`} />
-            {busy ? "Checking…" : "Refresh"}
+            {busy ? t(A.checking) : t(common.refresh)}
           </button>
         }
       />
@@ -32,9 +38,15 @@ export function Overview({ summary }: { summary: Summary }) {
         <div role="alert" className="mb-4 flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <Icon d={paths.alert} className="mt-0.5 size-5 shrink-0" />
           <div className="min-w-0">
-            <p className="font-semibold">Hosting setup is incomplete</p>
+            <p className="font-semibold">{t(A.hostingIncomplete)}</p>
             <p className="mt-0.5 break-words">{s.setupError}</p>
           </div>
+        </div>
+      )}
+
+      {s?.billing && !s.billing.configured && (
+        <div className="mb-4">
+          <BillingSetupNote setup={s.billing} compact />
         </div>
       )}
 
@@ -42,7 +54,7 @@ export function Overview({ summary }: { summary: Summary }) {
         <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <p className="flex items-center gap-2 font-semibold">
             <Icon d={paths.alert} className="size-5 shrink-0" />
-            {problems.length === 1 ? "1 connection needs attention" : `${problems.length} connections need attention`}
+            {problems.length === 1 ? t(A.connNeedsAttentionOne) : t(A.connNeedAttentionMany, { count: problems.length })}
           </p>
           <ul className="mt-1.5 space-y-1 pl-7">
             {problems.map(({ h, name }) => (
@@ -56,18 +68,18 @@ export function Overview({ summary }: { summary: Summary }) {
       {conn && !problems.length && !s?.setupError && conn.working > 0 && (
         <p role="status" className="mb-4 flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
           <Icon d={paths.check} className="size-5 shrink-0" />
-          Everything that's set up is working.
+          {t(A.allWorking)}
         </p>
       )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <OverviewCard
-          title="Telegram accounts"
+          title={t(A.tgAccounts)}
           icon={<span className="grid size-10 place-items-center rounded-xl bg-telegram text-white"><TelegramIcon className="size-5" /></span>}
           res={status}
-          health={s && telegramAccountsHealth(s)}
+          health={s && telegramAccountsHealth(s, t)}
           manage="connections"
-          extra={{ href: "/?settings=1", label: "Sign in accounts" }}
+          extra={{ href: "/?settings=1", label: t(A.signInAccounts) }}
         >
           {s && <TelegramAccounts s={s} />}
         </OverviewCard>
@@ -76,38 +88,38 @@ export function Overview({ summary }: { summary: Summary }) {
           title="Facebook Messenger"
           icon={<span className="grid size-10 place-items-center rounded-xl bg-messenger text-white"><MessengerIcon className="size-5" /></span>}
           res={status}
-          health={s && messengerHealth(s)}
+          health={s && messengerHealth(s, t)}
           manage="connections"
-          extra={{ href: "/?settings=1", label: "Connect Pages" }}
+          extra={{ href: "/?settings=1", label: t(A.connectPages) }}
         >
           {s && <Messenger s={s} />}
         </OverviewCard>
 
         <OverviewCard
-          title="Telegram bot"
+          title={t(A.tgBot)}
           icon={<span className="grid size-10 place-items-center rounded-xl bg-telegram/15 text-telegram"><TelegramIcon className="size-5" /></span>}
           res={status}
-          health={s && telegramBotHealth(s)}
+          health={s && telegramBotHealth(s, t)}
           manage="connections"
         >
           {s && <Bot s={s} />}
         </OverviewCard>
 
         <OverviewCard
-          title="Users"
+          title={t(A.navUsers)}
           icon={<span className="grid size-10 place-items-center rounded-xl bg-ink text-white"><Icon d={paths.users} className="size-5" /></span>}
           res={users}
-          health={users.data && { tone: "ok", label: `${users.data.length} user${users.data.length === 1 ? "" : "s"}` }}
+          health={users.data && { tone: "ok", label: t(users.data.length === 1 ? A.usersOne : A.usersMany, { count: users.data.length }) }}
           manage="users"
         >
           {users.data && <UsersBody list={users.data} />}
         </OverviewCard>
 
         <OverviewCard
-          title="Storage"
+          title={t(A.storage)}
           icon={<span className="grid size-10 place-items-center rounded-xl bg-paper text-ink ring-1 ring-line"><Icon d={paths.database} className="size-5" /></span>}
           res={data}
-          health={data.data && { tone: "ok", label: `${mb(data.data.files.bytes)} of files` }}
+          health={data.data && { tone: "ok", label: t(A.filesSize, { size: mb(data.data.files.bytes) }) }}
           manage="data"
           className="lg:col-span-2"
         >
@@ -137,6 +149,7 @@ function OverviewCard<T>({
   className?: string;
   children: React.ReactNode;
 }) {
+  const t = useT();
   const first = res.data === undefined;
   return (
     <section className={`${card} flex min-w-0 flex-col p-4 sm:p-5 ${className}`} aria-busy={res.loading || undefined}>
@@ -150,7 +163,7 @@ function OverviewCard<T>({
         {first && res.error ? (
           <ErrorLine error={res.error} onRetry={() => void res.reload()} />
         ) : first ? (
-          <div className="space-y-2.5" role="status" aria-label={`Loading ${title}`}>
+          <div className="space-y-2.5" role="status" aria-label={t(A.loadingX, { name: title })}>
             <Skeleton className="h-4 w-3/4" />
             <Skeleton className="h-4 w-1/2" />
             <Skeleton className="h-4 w-2/3" />
@@ -161,7 +174,7 @@ function OverviewCard<T>({
             {health?.hint && health.tone !== "ok" && <p className={`mt-3 text-sm break-words ${health.tone === "bad" ? "text-rose-700" : health.tone === "warn" ? "text-amber-800" : "text-muted"}`}>{health.hint}</p>}
             {res.error && (
               <div className="mt-3">
-                <ErrorLine error={`Couldn't refresh: ${res.error}`} onRetry={() => void res.reload()} />
+                <ErrorLine error={t(A.couldntRefreshX, { error: res.error })} onRetry={() => void res.reload()} />
               </div>
             )}
           </>
@@ -174,8 +187,8 @@ function OverviewCard<T>({
             {extra.label}
           </a>
         )}
-        <SectionLink to={manage} className={`inline-flex min-h-11 items-center sm:min-h-10 gap-1 rounded-xl px-3 py-2 text-sm font-semibold text-messenger transition hover:bg-messenger/5 ${ring}`} aria-label={`Manage ${title}`}>
-          Manage
+        <SectionLink to={manage} className={`inline-flex min-h-11 items-center sm:min-h-10 gap-1 rounded-xl px-3 py-2 text-sm font-semibold text-messenger transition hover:bg-messenger/5 ${ring}`} aria-label={t(A.manageX, { name: title })}>
+          {t(A.manage)}
           <Icon d={paths.chevron} className="size-4" />
         </SectionLink>
       </div>
@@ -188,21 +201,23 @@ function Row({ children }: { children: React.ReactNode }) {
 }
 
 function TelegramAccounts({ s }: { s: NonNullable<Summary["status"]["data"]> }) {
-  const t = s.telegramUser;
-  if (!t.available) return <p className="text-sm text-muted">The Telegram account app (API ID and hash) isn't set up yet.</p>;
-  const accounts = t.accounts ?? [];
-  if (!accounts.length) return <p className="text-sm text-muted">No Telegram account is signed in yet.</p>;
+  const t = useT();
+  const { lang } = useLang();
+  const tg = s.telegramUser;
+  if (!tg.available) return <p className="text-sm text-muted">{t(A.tgAppNotSetUp)}</p>;
+  const accounts = tg.accounts ?? [];
+  if (!accounts.length) return <p className="text-sm text-muted">{t(A.noTgAccount)}</p>;
   return (
     <ul className="divide-y divide-line">
       {accounts.map((a) => (
         <Row key={a.id}>
           <Dot tone={!a.connected ? "bad" : a.syncError ? "warn" : "ok"} className="mt-1.5" />
           <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium">{a.name || "Telegram account"}</p>
+            <p className="truncate text-sm font-medium">{a.name || t(A.telegramAccount)}</p>
             <p className="text-xs break-words text-muted">
-              {!a.connected ? <span className="text-rose-700">Signed out{a.error ? `: ${a.error}` : ""}</span> : a.syncError ? <span className="text-amber-800">Sync problem: {a.syncError}</span> : a.lastSync ? `Synced ${ago(a.lastSync)}` : "Connected, not synced yet"}
-              {a.live ? " · live" : ""}
-              {a.ownerName ? ` · by ${a.ownerName}` : ""}
+              {!a.connected ? <span className="text-rose-700">{a.error ? t(A.signedOutErr, { error: a.error }) : t(A.signedOut)}</span> : a.syncError ? <span className="text-amber-800">{t(A.syncProblemErr, { error: a.syncError })}</span> : a.lastSync ? t(A.syncedAgo, { ago: ago(a.lastSync, lang) }) : t(A.connectedNotSynced)}
+              {a.live ? ` · ${t(A.live)}` : ""}
+              {a.ownerName ? ` · ${t(A.byName, { name: a.ownerName })}` : ""}
             </p>
           </div>
         </Row>
@@ -212,19 +227,22 @@ function TelegramAccounts({ s }: { s: NonNullable<Summary["status"]["data"]> }) 
 }
 
 function Bot({ s }: { s: NonNullable<Summary["status"]["data"]> }) {
+  const t = useT();
   const b = s.telegram;
-  if (!b.configured) return <p className="text-sm text-muted">Optional. Add a bot token from @BotFather in Connections to receive its chats too.</p>;
+  if (!b.configured) return <p className="text-sm text-muted">{t(A.botOptionalHint)}</p>;
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
-      <dt className="text-muted">Bot</dt>
-      <dd className="truncate font-medium">{b.account ?? "Unknown"}</dd>
-      <dt className="text-muted">Receives by</dt>
-      <dd>{b.mode === "webhook" ? (b.connected && !b.error ? "Webhook (OK)" : "Webhook") : b.mode === "polling" ? "Polling" : (b.mode ?? "Unknown")}</dd>
+      <dt className="text-muted">{t(A.bot)}</dt>
+      <dd className="truncate font-medium">{b.account ?? t(A.unknown)}</dd>
+      <dt className="text-muted">{t(A.receivesBy)}</dt>
+      <dd>{b.mode === "webhook" ? (b.connected && !b.error ? t(A.webhookOkParen) : "Webhook") : b.mode === "polling" ? "Polling" : (b.mode ?? t(A.unknown))}</dd>
     </dl>
   );
 }
 
 function Messenger({ s }: { s: NonNullable<Summary["status"]["data"]> }) {
+  const t = useT();
+  const { lang } = useLang();
   const m = s.messenger;
   const pages = m.pages ?? [];
   return (
@@ -237,8 +255,8 @@ function Messenger({ s }: { s: NonNullable<Summary["status"]["data"]> }) {
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium">{p.name}</p>
                 <p className="text-xs break-words text-muted">
-                  {p.tokenError ? <span className="text-rose-700">Connect again: {p.tokenError}</span> : p.subscribed === false || p.subscribeError ? <span className="text-amber-800">Not receiving messages{p.subscribeError ? `: ${p.subscribeError}` : ""}</span> : "Receiving messages"}
-                  {p.connectedByName ? ` · by ${p.connectedByName}` : ""}
+                  {p.tokenError ? <span className="text-rose-700">{t(A.connectAgainErr, { error: p.tokenError })}</span> : p.subscribed === false || p.subscribeError ? <span className="text-amber-800">{t(A.notReceivingMessages)}{p.subscribeError ? `: ${p.subscribeError}` : ""}</span> : t(A.receivingMessages)}
+                  {p.connectedByName ? ` · ${t(A.byName, { name: p.connectedByName })}` : ""}
                 </p>
               </div>
             </Row>
@@ -247,18 +265,18 @@ function Messenger({ s }: { s: NonNullable<Summary["status"]["data"]> }) {
       ) : m.configured ? (
         // A Page token from the server's environment (no Page connected with Facebook Login).
         <p className="text-sm break-words">
-          <span className="text-muted">Page token:</span> {m.account ? <b className="font-medium">{m.account}</b> : <span className="text-muted">couldn&rsquo;t read the Page name</span>}
+          <span className="text-muted">{t(A.pageToken)}</span> {m.account ? <b className="font-medium">{m.account}</b> : <span className="text-muted">{t(A.couldntReadPageName)}</span>}
           {m.mode && m.mode !== "Page token" ? <span className="text-muted"> · {m.mode}</span> : null}
         </p>
       ) : (
-        <p className="text-sm text-muted">{m.setup?.app ? "The Meta app is set up. No Facebook Page is connected yet." : "The Meta app (App ID and secret) isn't set up yet."}</p>
+        <p className="text-sm text-muted">{m.setup?.app ? t(A.metaAppNoPage) : t(A.metaAppNotSetUp)}</p>
       )}
       {(m.configured || m.setup?.app) && (
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
           <dt className="text-muted">Webhook</dt>
-          <dd>{m.setup?.verifiedAt ? `Verified ${ago(m.setup.verifiedAt)}` : m.setup?.verifyTokenSet ? "Not verified yet" : "No verify token yet"}</dd>
-          <dt className="text-muted">Last event</dt>
-          <dd>{m.setup?.lastEventAt ? ago(m.setup.lastEventAt) : "None yet"}</dd>
+          <dd>{m.setup?.verifiedAt ? t(A.verifiedAgo, { ago: ago(m.setup.verifiedAt, lang) }) : m.setup?.verifyTokenSet ? t(A.notVerifiedYet) : t(A.noVerifyToken)}</dd>
+          <dt className="text-muted">{t(A.lastEvent)}</dt>
+          <dd>{m.setup?.lastEventAt ? ago(m.setup.lastEventAt, lang) : t(A.noneYet)}</dd>
         </dl>
       )}
     </div>
@@ -266,13 +284,16 @@ function Messenger({ s }: { s: NonNullable<Summary["status"]["data"]> }) {
 }
 
 function UsersBody({ list }: { list: { id: string; name: string; avatarUrl?: string; role: string }[] }) {
+  const t = useT();
+  const num = useNum();
   const admins = list.filter((u) => u.role === "admin").length;
+  const members = list.length - admins;
   return (
     <div className="flex flex-wrap items-center justify-between gap-4">
       <div>
         <p className="text-3xl font-bold tracking-tight tabular-nums">{num(list.length)}</p>
         <p className="text-sm text-muted">
-          {admins} admin{admins === 1 ? "" : "s"} · {list.length - admins} member{list.length - admins === 1 ? "" : "s"}
+          {t(admins === 1 ? A.adminsOne : A.adminsMany, { count: admins })} · {t(members === 1 ? A.membersOne : A.membersMany, { count: members })}
         </p>
       </div>
       <div className="flex -space-x-2" aria-hidden>
@@ -286,10 +307,13 @@ function UsersBody({ list }: { list: { id: string; name: string; avatarUrl?: str
 }
 
 function Storage({ d }: { d: NonNullable<Summary["data"]["data"]> }) {
+  const t = useT();
+  const num = useNum();
+  const { lang } = useLang();
   const tiles: [string, string, string?][] = [
-    ["Chats", num(d.chats)],
-    ["Messages", num(d.messages)],
-    ["Stored files", num(d.files.files), mb(d.files.bytes)],
+    [t(A.chats), num(d.chats)],
+    [t(A.messages), num(d.messages)],
+    [t(A.storedFiles), num(d.files.files), mb(d.files.bytes)],
   ];
   return (
     <div>
@@ -302,7 +326,7 @@ function Storage({ d }: { d: NonNullable<Summary["data"]["data"]> }) {
           </div>
         ))}
       </dl>
-      <p className="mt-3 text-xs text-muted">{d.statsSince ? `Dashboard counts messages since ${new Date(d.statsSince).toLocaleString()}.` : "Dashboard counts all stored messages."}</p>
+      <p className="mt-3 text-xs text-muted">{d.statsSince ? t(A.statsSinceDate, { date: formatDate(lang, d.statsSince, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" }) }) : t(A.statsAllMessages)}</p>
     </div>
   );
 }

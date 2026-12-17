@@ -1,4 +1,4 @@
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { seedDemo } from "@/lib/demo";
 import { visibleTo } from "@/lib/ownership";
 import { listConversations } from "@/lib/store";
@@ -6,7 +6,7 @@ import { listConversations } from "@/lib/store";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   await seedDemo();
   const all = await listConversations();

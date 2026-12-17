@@ -1,8 +1,10 @@
 @import "tailwindcss";
 
 @theme {
-  /* Inter for Latin; Khmer letters (not in Inter) come from the Khmer font picked in Settings. */
-  --font-sans: var(--font-inter), var(--font-khmer), ui-sans-serif, system-ui, sans-serif, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji";
+  /* The UI: Inter for Latin, Kantumruy Pro for Khmer letters (not in Inter). */
+  --font-sans: var(--font-inter), var(--font-kantumruy), "Khmer UI", "Leelawadee UI", ui-sans-serif, system-ui, sans-serif, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji";
+  /* Chat text (bubbles, composer, chat-list previews: class font-chat): Khmer letters in the font picked in Settings. */
+  --font-chat: var(--font-inter), var(--font-khmer), ui-sans-serif, system-ui, sans-serif, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji";
   --color-ink: #0f1419;
   --color-paper: #f6f7f9;
   --color-line: #e5e7eb;
@@ -11,11 +13,29 @@
   --color-telegram: #229ed9;
 }
 
-/* Khmer font choice (components/khmer-fonts.ts). Each falls back to Kantumruy Pro, then the device's own. */
+/* Khmer font for chat text (components/khmer-fonts.ts). Each falls back to Kantumruy Pro, then the device's own. */
 :root { --font-khmer: var(--font-kantumruy), "Khmer UI", "Leelawadee UI"; }
 :root[data-khmer-font="noto"] { --font-khmer: var(--font-noto-khmer), var(--font-kantumruy), "Khmer UI"; }
 :root[data-khmer-font="hanuman"] { --font-khmer: var(--font-hanuman), var(--font-kantumruy), "Khmer UI"; }
 :root[data-khmer-font="koh"] { --font-khmer: var(--font-koh-santepheap), var(--font-kantumruy), "Khmer UI"; }
+
+/*
+ * App language Khmer (<html class="lang-km">, set from the chating_lang cookie in app/layout.tsx).
+ * Latin text stays Inter; Khmer UI letters use Kantumruy Pro (chat text: the font picked in Settings).
+ * Khmer script has tall vowels and subscripts, so lines get a little more room and nothing is clipped.
+ */
+html.lang-km {
+  --text-xs--line-height: 1.6;
+  --text-sm--line-height: 1.6;
+  --text-base--line-height: 1.65;
+  --text-lg--line-height: 1.6;
+  --text-xl--line-height: 1.55;
+  --text-2xl--line-height: 1.5;
+  --text-3xl--line-height: 1.45;
+}
+html.lang-km body { line-height: 1.65; }
+/* Letter-spacing pulls Khmer clusters apart (small uppercase headings and badges): none in Khmer. */
+html.lang-km :is(.tracking-wide, .tracking-wider, .tracking-widest) { letter-spacing: normal; }
 
 html, body { height: 100%; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }

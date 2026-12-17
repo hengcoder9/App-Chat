@@ -1,4 +1,4 @@
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { APP_OWNER, EVERYONE, canSeeOwner, ownerOf } from "@/lib/owner-of";
 import { ownerMaps } from "@/lib/ownership";
 import { computeStats } from "@/lib/stats";
@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
  * Counts only the chats this user can see. owner (admins): only that person's chats.
  */
 export async function GET(req: Request) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   const q = new URL(req.url).searchParams;
   const platform = q.get("platform");

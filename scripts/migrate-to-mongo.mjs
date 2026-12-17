@@ -1,5 +1,5 @@
 // One-time copy from data/db.json (one machine) to MongoDB (Vercel).
-// Copies users, saved settings (API keys), the Telegram account login and known Telegram chats' ids.
+// Copies users (with their plans and payments), saved settings (API keys), the Telegram account login and known Telegram chats' ids.
 // Chats and messages are not copied: they sync again from Telegram and Messenger.
 //
 //   node scripts/migrate-to-mongo.mjs <path to .env file with MONGODB_URI>
@@ -36,6 +36,9 @@ try {
     await m.collection("users").replaceOne({ _id: u.id }, { ...u, _id: u.id }, { upsert: true });
     users++;
   }
+  // Member plans and payments (lib/billing.ts).
+  for (const s of Object.values(db.subscriptions ?? {})) await m.collection("subscriptions").replaceOne({ _id: s.userId }, { ...s, _id: s.userId }, { upsert: true });
+  for (const p of Object.values(db.payments ?? {})) await m.collection("payments").replaceOne({ _id: p.id }, { ...p, _id: p.id }, { upsert: true });
   let meta = 0;
   for (const [k, value] of Object.entries(db.meta ?? {})) {
     if (!KEEP_META(k)) continue;

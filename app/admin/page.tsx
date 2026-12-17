@@ -1,11 +1,17 @@
+import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import AdminPanel from "@/components/AdminPanel";
 import { PhoneTabBar, PhoneTabBarSpace } from "@/components/PhoneTabBar";
 import { SideRail } from "@/components/SideRail";
 import { getCurrentUser } from "@/lib/auth";
+import { admin } from "@/lib/i18n/admin";
+import { trs } from "@/lib/i18n/server-lang";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Admin · Chating" };
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: await trs(admin.metaTitle) };
+}
 
 export default async function AdminPage() {
   const me = await getCurrentUser();

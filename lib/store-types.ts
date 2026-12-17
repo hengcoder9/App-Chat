@@ -1,4 +1,4 @@
-import type { Conversation, InboxEvent, Message, User } from "./types";
+import type { Conversation, InboxEvent, Message, Payment, Subscription, User } from "./types";
 
 /**
  * The storage the app runs on. Two drivers implement it:
@@ -58,6 +58,21 @@ export interface Driver {
    */
   tryLease(name: string, owner: string, ttlMs: number): Promise<boolean>;
   releaseLease(name: string, owner: string): Promise<void>;
+
+  /** Members' subscriptions (lib/billing.ts). One per user. */
+  getSubscription(userId: string): Promise<Subscription | undefined>;
+  listSubscriptions(): Promise<Subscription[]>;
+  /** Stores it only if this user has none yet (atomically); returns the one stored now. */
+  addSubscriptionIfMissing(s: Subscription): Promise<Subscription>;
+  /** Replaces it (callers hold the user's billing lease). */
+  putSubscription(s: Subscription): Promise<void>;
+  deleteSubscription(userId: string): Promise<void>;
+
+  /** KHQR payments (lib/billing.ts). */
+  getPayment(id: string): Promise<Payment | undefined>;
+  putPayment(p: Payment): Promise<void>;
+  /** Newest first; only this user's when userId is given. */
+  listPayments(limit: number, userId?: string): Promise<Payment[]>;
 
   /** Appends an event for the inbox to pick up; returns its sequence number (always increasing). */
   appendEvent(e: InboxEvent): Promise<number>;

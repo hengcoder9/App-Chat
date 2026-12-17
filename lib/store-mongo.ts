@@ -1,6 +1,6 @@
 import { MongoClient, type Collection, type Db } from "mongodb";
 import { applyConversationChange, definedOnly, type ConversationChange, type Driver } from "./store-types";
-import type { Conversation, InboxEvent, Message, User } from "./types";
+import type { Conversation, InboxEvent, Message, Payment, Subscription, User } from "./types";
 
 /*
  * MongoDB driver (MONGODB_URI). Safe with many short-lived instances at once:
@@ -52,6 +52,8 @@ function db(): Promise<Db> {
           d.collection("users").createIndex({ email: 1 }, { unique: true }),
           d.collection("kv").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
           d.collection("events").createIndex({ at: 1 }, { expireAfterSeconds: EVENT_TTL_SECONDS }),
+          d.collection("payments").createIndex({ createdAt: -1 }),
+          d.collection("payments").createIndex({ userId: 1, createdAt: -1 }),
         ]);
         return d;
       })
@@ -71,6 +73,8 @@ const users = () => col<WithId<User>>("users");
 const kv = () => col<KvDoc>("kv");
 const events = () => col<EventDoc>("events");
 const counters = () => col<CounterDoc>("counters");
+const subscriptions = () => col<WithId<Subscription>>("subscriptions");
+const payments = () => col<WithId<Payment>>("payments");
 
 /** Drops Mongo's _id so callers get the plain app object. */
 function plain<T>(doc: (T & { _id?: unknown }) | null | undefined): T | undefined {
@@ -218,6 +222,42 @@ export const mongoDriver: Driver = {
   },
   async deleteUser(id) {
     await (await users()).deleteOne({ _id: id });
+  },
+
+  async getSubscription(userId) {
+    return plain<Subscription>(await (await subscriptions()).findOne({ _id: userId }));
+  },
+  async listSubscriptions() {
+    return (await (await subscriptions()).find({}).toArray()).map((d) => plain<Subscription>(d)!);
+  },
+  async addSubscriptionIfMissing(sub) {
+    const c = await subscriptions();
+    try {
+      // $setOnInsert: an existing subscription is never changed here.
+      const d = await c.findOneAndUpdate({ _id: sub.userId }, { $setOnInsert: { ...(definedOnly(sub) as Subscription) } }, { upsert: true, returnDocument: "after" });
+      return plain<Subscription>(d) ?? sub;
+    } catch (e) {
+      // Two instances inserting at once: one wins, the other reads the winner's.
+      if (!isDuplicate(e)) throw e;
+      return plain<Subscription>(await c.findOne({ _id: sub.userId })) ?? sub;
+    }
+  },
+  async putSubscription(sub) {
+    await (await subscriptions()).replaceOne({ _id: sub.userId }, { ...(definedOnly(sub) as Subscription) }, { upsert: true });
+  },
+  async deleteSubscription(userId) {
+    await (await subscriptions()).deleteOne({ _id: userId });
+  },
+
+  async getPayment(id) {
+    return plain<Payment>(await (await payments()).findOne({ _id: id }));
+  },
+  async putPayment(p) {
+    await (await payments()).replaceOne({ _id: p.id }, { ...(definedOnly(p) as Payment) }, { upsert: true });
+  },
+  async listPayments(limit, userId) {
+    const docs = await (await payments()).find(userId ? { userId } : {}).sort({ createdAt: -1 }).limit(limit).toArray();
+    return docs.map((d) => plain<Payment>(d)!);
   },
 
   async kvGet<T>(key: string) {

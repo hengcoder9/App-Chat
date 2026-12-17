@@ -1,5 +1,5 @@
 import { after } from "next/server";
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { ownsTelegramAccount } from "@/lib/ownership";
 import { syncTelegram } from "@/lib/platforms/telegram-user";
 import { chatAvatar } from "@/lib/tg-avatars";
@@ -12,7 +12,7 @@ const INT = /^-?\d{1,20}$/;
 
 /** A Telegram chat's photo (the account's owner and admins only). ?peer=<chat id>&photo=<photo id>&dc=<data center>. */
 export async function GET(req: Request) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   const q = new URL(req.url).searchParams;
   const peer = q.get("peer") ?? "";

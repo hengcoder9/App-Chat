@@ -2,11 +2,16 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Icon, MessengerIcon, TelegramIcon, paths } from "../icons";
-import { LoadState, SectionHeader, StatusPill, btn, callJson, card, getList, input, ring } from "./shared";
+import { useT } from "../LanguageProvider";
+import { admin as A, adminSettings } from "@/lib/i18n/admin";
+import { common } from "@/lib/i18n/common";
+import type { Entry } from "@/lib/i18n";
+import { BillingSetupNote } from "./Billing";
+import { LoadState, SectionHeader, StatusPill, btn, callJson, card, getList, input, ring, type StatusInfo } from "./shared";
 
 interface Setting {
   key: string;
-  group: "telegram-account" | "telegram-bot" | "facebook" | "app";
+  group: "telegram-account" | "telegram-bot" | "facebook" | "app" | "billing";
   label: string;
   help: string;
   secret: boolean;
@@ -17,15 +22,52 @@ interface Setting {
   value: string;
 }
 
-const GROUPS: { id: Setting["group"]; title: string; desc: string; icon: React.ReactNode; test?: "telegram-account" | "telegram-bot" | "facebook"; required?: string[] }[] = [
-  { id: "telegram-account", title: "Telegram account app", desc: "Lets you sign in with your own Telegram account (QR code / phone). Get the values at my.telegram.org → API development tools.", icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-telegram text-white"><TelegramIcon className="size-5" /></span>, test: "telegram-account", required: ["TELEGRAM_API_ID", "TELEGRAM_API_HASH"] },
-  { id: "facebook", title: "Meta app (Facebook Messenger)", desc: "Powers “Continue with Facebook” for Pages and checks webhook signatures. From developers.facebook.com → your app → Settings → Basic.", icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-messenger text-white"><MessengerIcon className="size-5" /></span>, test: "facebook", required: ["MESSENGER_APP_ID", "MESSENGER_APP_SECRET"] },
-  { id: "telegram-bot", title: "Telegram bot (optional)", desc: "A bot from @BotFather. Its chats appear marked “bot”.", icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-telegram/15 text-telegram"><TelegramIcon className="size-5" /></span>, test: "telegram-bot", required: ["TELEGRAM_BOT_TOKEN"] },
-  { id: "app", title: "App", desc: "General settings.", icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-ink text-white"><Icon d={paths.settings} className="size-5" /></span> },
+const GROUPS: { id: Setting["group"]; title: Entry; desc: Entry; icon: React.ReactNode; test?: "telegram-account" | "telegram-bot" | "facebook"; required?: string[] }[] = [
+  { id: "telegram-account", title: A.grpTgAccountTitle, desc: A.grpTgAccountDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-telegram text-white"><TelegramIcon className="size-5" /></span>, test: "telegram-account", required: ["TELEGRAM_API_ID", "TELEGRAM_API_HASH"] },
+  { id: "facebook", title: A.grpFacebookTitle, desc: A.grpFacebookDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-messenger text-white"><MessengerIcon className="size-5" /></span>, test: "facebook", required: ["MESSENGER_APP_ID", "MESSENGER_APP_SECRET"] },
+  { id: "telegram-bot", title: A.grpTgBotTitle, desc: A.grpTgBotDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-telegram/15 text-telegram"><TelegramIcon className="size-5" /></span>, test: "telegram-bot", required: ["TELEGRAM_BOT_TOKEN"] },
+  { id: "app", title: A.grpAppTitle, desc: A.grpAppDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-ink text-white"><Icon d={paths.settings} className="size-5" /></span> },
 ];
 
+/** AnajakPay's keys: shown in Admin → Billing rather than here. */
+const BILLING_GROUP: (typeof GROUPS)[number] = {
+  id: "billing",
+  title: A.grpBillingTitle,
+  desc: A.grpBillingDesc,
+  icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-emerald-600 text-white"><Icon d={paths.card} className="size-5" /></span>,
+  required: ["ANAJAKPAY_PROFILE_ID", "ANAJAKPAY_SECRET"],
+};
+
+/** Admin → Billing: enter or change the AnajakPay keys (stored encrypted like the other app keys). */
+export function BillingKeys({ onSaved }: { onSaved: () => void }) {
+  const [settings, setSettings] = useState<Setting[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    setLoadError(null);
+    try {
+      setSettings(await getList<Setting>("/api/admin/settings"));
+    } catch (e) {
+      setLoadError((e as Error).message);
+    }
+  }, []);
+  useEffect(() => void load(), [load]);
+  if (!settings) return <LoadState error={loadError} onRetry={() => void load()} rows={2} />;
+  return (
+    <GroupCard
+      group={BILLING_GROUP}
+      settings={settings.filter((s) => s.group === "billing")}
+      onSaved={(s) => {
+        setSettings(s);
+        onSaved();
+      }}
+      onTested={onSaved}
+    />
+  );
+}
+
 /** The API apps' settings (stored encrypted on the server). `onChanged` runs after a save or test, so the Overview's status follows. */
-export function Connections({ onChanged }: { onChanged: () => void }) {
+export function Connections({ onChanged, billing }: { onChanged: () => void; billing?: StatusInfo["billing"] }) {
+  const t = useT();
   const [settings, setSettings] = useState<Setting[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const load = useCallback(async () => {
@@ -41,24 +83,28 @@ export function Connections({ onChanged }: { onChanged: () => void }) {
   return (
     <div>
       <SectionHeader
-        title="Connections"
+        title={t(A.navConnections)}
         desc={
           <>
-            Values saved here are stored encrypted and take priority over <code className="rounded bg-paper px-1 ring-1 ring-line">.env.local</code>. Secrets are never shown again after saving; leave a secret field empty to keep its current value.
+            {t(A.connDescBefore)} <code className="rounded bg-paper px-1 ring-1 ring-line">.env.local</code>
+            {t(A.connDescAfter)}
           </>
         }
       />
       <p className="mb-5 flex items-start gap-2 rounded-xl bg-white px-3.5 py-2.5 text-sm text-muted ring-1 ring-line">
         <Icon d={paths.key} className="mt-0.5 size-4 shrink-0" />
         <span>
-          These are the app keys. Telegram accounts are signed in, and Facebook Pages connected, in{" "}
-          <a href="/?settings=1" className={`rounded font-medium text-messenger underline-offset-2 hover:underline ${ring}`}>Settings</a>.
+          {t(A.appKeysNote)}{" "}
+          <a href="/?settings=1" className={`rounded font-medium text-messenger underline-offset-2 hover:underline ${ring}`}>{t(common.settings)}</a>
+          {t(A.fullStop)}
         </span>
       </p>
       {!settings ? (
         <LoadState error={loadError} onRetry={() => void load()} rows={6} />
       ) : (
         <div className="space-y-5">
+          {/* Member payments use server env vars (not saved here): say what's missing and the webhook URL. */}
+          {billing && <BillingSetupNote setup={billing} />}
           {GROUPS.map((g) => (
             <GroupCard
               key={g.id}
@@ -78,6 +124,7 @@ export function Connections({ onChanged }: { onChanged: () => void }) {
 }
 
 function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROUPS)[number]; settings: Setting[]; onSaved: (s: Setting[]) => void; onTested: () => void }) {
+  const t = useT();
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -95,13 +142,13 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
       // The answer to a save is the full settings list; anything else is an error.
       if (!ok || !Array.isArray(j)) {
         setErrors((j.errors as Record<string, string> | undefined) ?? {});
-        setMsg({ ok: false, text: j.error ?? "Some values are not valid." });
+        setMsg({ ok: false, text: j.error ?? t(A.someInvalid) });
         return false;
       }
       setErrors({});
       setDraft({});
       onSaved(j as unknown as Setting[]);
-      setMsg({ ok: true, text: "Saved. Changes apply right away." });
+      setMsg({ ok: true, text: t(A.savedApplyNow) });
       return true;
     } finally {
       setBusy(null);
@@ -114,7 +161,7 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
     setBusy("test");
     try {
       const { j } = await callJson("/api/admin/test", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: group.test }) });
-      setMsg({ ok: j.ok === true, text: String(j.message ?? j.error ?? "No answer from the test.") });
+      setMsg({ ok: j.ok === true, text: String(j.message ?? j.error ?? t(A.noTestAnswer)) });
       onTested();
     } finally {
       setBusy(null);
@@ -126,10 +173,10 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
       <div className="flex flex-wrap items-start gap-3 p-4 sm:flex-nowrap sm:p-5">
         {group.icon}
         <div className="min-w-0 flex-1 basis-48">
-          <h3 id={headingId} className="font-semibold">{group.title}</h3>
-          <p className="mt-0.5 text-sm text-muted">{group.desc}</p>
+          <h3 id={headingId} className="font-semibold">{t(group.title)}</h3>
+          <p className="mt-0.5 text-sm text-muted">{t(group.desc)}</p>
         </div>
-        {group.test && <StatusPill tone={configured ? "ok" : "off"} label={configured ? "Configured" : "Not set"} />}
+        {(group.test || group.required) && <StatusPill tone={configured ? "ok" : "off"} label={configured ? t(A.configured) : t(A.notSet)} />}
       </div>
 
       <form
@@ -142,15 +189,17 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
           {settings.map((s) => {
             const id = `admin-setting-${s.key}`;
             const helpId = `${id}-help`;
+            const text = adminSettings[s.key];
+            const label = text ? t(text.label) : s.label;
             return (
               <div key={s.key} className="min-w-0">
                 <div className="mb-1.5 flex flex-wrap items-center gap-2">
-                  <label htmlFor={id} className="text-sm font-medium">{s.label}</label>
-                  <SourceTag s={s} disabled={!!busy} onClear={() => void send({ [s.key]: null })} />
+                  <label htmlFor={id} className="text-sm font-medium">{label}</label>
+                  <SourceTag s={s} label={label} disabled={!!busy} onClear={() => void send({ [s.key]: null })} />
                 </div>
                 {s.options ? (
                   <select id={id} aria-describedby={helpId} className={input} value={draft[s.key] ?? s.value ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}>
-                    {!s.value && <option value="">Default</option>}
+                    {!s.value && <option value="">{t(A.defaultOption)}</option>}
                     {s.options.map((o) => <option key={o}>{o}</option>)}
                   </select>
                 ) : (
@@ -162,12 +211,12 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
                     type={s.secret ? "password" : "text"}
                     autoComplete="off"
                     spellCheck={false}
-                    placeholder={s.secret ? (s.hasValue ? `${s.value} (saved, type to replace)` : "Not set") : s.placeholder ?? ""}
+                    placeholder={s.secret ? (s.hasValue ? t(A.savedTypeToReplace, { value: s.value }) : t(A.notSet)) : s.placeholder ?? ""}
                     value={draft[s.key] ?? (s.secret ? "" : s.value)}
                     onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}
                   />
                 )}
-                <p id={helpId} className={`mt-1.5 text-xs break-words ${errors[s.key] ? "font-medium text-rose-600" : "text-muted"}`}>{errors[s.key] ?? s.help}</p>
+                <p id={helpId} className={`mt-1.5 text-xs break-words ${errors[s.key] ? "font-medium text-rose-600" : "text-muted"}`}>{errors[s.key] ?? (text ? t(text.help) : s.help)}</p>
               </div>
             );
           })}
@@ -181,7 +230,7 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
                 {msg.text}
               </p>
             ) : dirty ? (
-              <p className="text-sm text-muted">Unsaved changes</p>
+              <p className="text-sm text-muted">{t(A.unsavedChanges)}</p>
             ) : null}
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
@@ -195,16 +244,16 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
                 }}
                 className={btn.ghost}
               >
-                Discard
+                {t(A.discard)}
               </button>
             )}
             {group.test && (
               <button type="button" onClick={() => void test()} disabled={!!busy} className={btn.secondary}>
-                {busy === "test" ? "Testing…" : dirty ? "Save & test" : "Test connection"}
+                {busy === "test" ? t(A.testing) : dirty ? t(A.saveAndTest) : t(A.testConnection)}
               </button>
             )}
             <button type="submit" disabled={!dirty || !!busy} className={btn.primary}>
-              {busy === "save" ? "Saving…" : "Save"}
+              {busy === "save" ? t(common.saving) : t(common.save)}
             </button>
           </div>
         </div>
@@ -213,8 +262,9 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
   );
 }
 
-function SourceTag({ s, disabled, onClear }: { s: Setting; disabled: boolean; onClear: () => void }) {
-  if (s.source === "env") return <span className="rounded-md bg-paper px-1.5 py-0.5 text-[11px] font-medium text-muted ring-1 ring-line" title="Value comes from .env.local">.env</span>;
+function SourceTag({ s, label, disabled, onClear }: { s: Setting; label: string; disabled: boolean; onClear: () => void }) {
+  const t = useT();
+  if (s.source === "env") return <span className="rounded-md bg-paper px-1.5 py-0.5 text-[11px] font-medium text-muted ring-1 ring-line" title={t(A.fromEnvTitle)}>.env</span>;
   if (s.source === "admin")
     return (
       // The chip looks small, but on phones the button around it is 44px tall (the label row grows to fit,
@@ -223,11 +273,11 @@ function SourceTag({ s, disabled, onClear }: { s: Setting; disabled: boolean; on
         type="button"
         onClick={onClear}
         disabled={disabled}
-        title="Remove the saved value and use .env.local again"
-        aria-label={`${s.label}: saved here. Reset to use .env.local again`}
+        title={t(A.resetTitle)}
+        aria-label={t(A.resetAria, { label })}
         className={`group -mx-1.5 inline-flex min-h-11 items-center rounded-lg px-1.5 disabled:opacity-50 sm:min-h-0 ${ring}`}
       >
-        <span className="rounded-md bg-messenger/10 px-1.5 py-0.5 text-[11px] font-medium text-messenger transition group-hover:bg-rose-50 group-hover:text-rose-600">saved · reset</span>
+        <span className="rounded-md bg-messenger/10 px-1.5 py-0.5 text-[11px] font-medium text-messenger transition group-hover:bg-rose-50 group-hover:text-rose-600">{t(A.savedReset)}</span>
       </button>
     );
   return null;

@@ -3,6 +3,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Icon, paths } from "./icons";
+import { useLang, useT } from "./LanguageProvider";
+import { formatDate, type Lang } from "@/lib/i18n";
+import { common } from "@/lib/i18n/common";
+import { inbox } from "@/lib/i18n/inbox";
 
 /*
  * Full-screen viewer for a chat's photos and videos: dark blurred backdrop, previous/next through the
@@ -44,14 +48,16 @@ const MIN = 1;
 const MAX = 4;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-function when(at: number) {
+function when(at: number, lang: Lang) {
   const d = new Date(at);
   const today = d.toDateString() === new Date().toDateString();
-  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return today ? time : `${d.toLocaleDateString([], { day: "numeric", month: "short", year: d.getFullYear() === new Date().getFullYear() ? undefined : "numeric" })}, ${time}`;
+  const time = formatDate(lang, d, { hour: "2-digit", minute: "2-digit" });
+  return today ? time : `${formatDate(lang, d, { day: "numeric", month: "short", year: d.getFullYear() === new Date().getFullYear() ? undefined : "numeric" })}, ${time}`;
 }
 
 function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
+  const t = useT();
+  const { lang } = useLang();
   const item = items[index]!;
   const count = items.length;
   const hasPrev = index > 0;
@@ -289,7 +295,7 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
       ref={dialogRef}
       role="dialog"
       aria-modal="true"
-      aria-label={`${item.kind === "image" ? "Photo" : "Video"} ${index + 1} of ${count}`}
+      aria-label={t(item.kind === "image" ? inbox.photoNofM : inbox.videoNofM, { n: index + 1, count })}
       className="fixed inset-0 z-[100] flex flex-col text-white"
     >
       {/* Backdrop */}
@@ -301,17 +307,17 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
 
       {/* Top bar */}
       <header className={`relative z-10 flex items-center gap-2 bg-gradient-to-b from-black/60 to-transparent px-2 pt-[max(env(safe-area-inset-top,0px),0.5rem)] pb-6 sm:px-4 ${ui}`}>
-        <button ref={closeRef} type="button" onClick={close} aria-label="Close" className={iconBtn}>
+        <button ref={closeRef} type="button" onClick={close} aria-label={t(common.close)} className={iconBtn}>
           <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" aria-hidden><path d="M6 6l12 12M18 6 6 18" /></svg>
         </button>
         <div className="min-w-0 flex-1 leading-tight">
           <div className="truncate text-[15px] font-semibold">{item.sender}</div>
-          <div className="truncate text-xs text-white/60">{when(item.at)}{count > 1 && <span> · {index + 1} / {count}</span>}</div>
+          <div className="truncate text-xs text-white/60">{when(item.at, lang)}{count > 1 && <span> · {index + 1} / {count}</span>}</div>
         </div>
-        <a href={item.url} target="_blank" rel="noreferrer" aria-label="Open original in a new tab" title="Open original" className={iconBtn}>
+        <a href={item.url} target="_blank" rel="noreferrer" aria-label={t(inbox.openOriginalNewTab)} title={t(inbox.openOriginal)} className={iconBtn}>
           <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg>
         </a>
-        <a href={item.url} download={item.name ?? true} aria-label="Download" title="Download" className={iconBtn}>
+        <a href={item.url} download={item.name ?? true} aria-label={t(inbox.download)} title={t(inbox.download)} className={iconBtn}>
           <Icon d={paths.download} className="size-5" />
         </a>
       </header>
@@ -331,13 +337,13 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
           style={{ transform: `translate(${drag.x}px, ${drag.y}px) scale(${visible ? 1 - drag.y / 2000 : 0.95})`, transitionProperty: "transform, opacity" }}
         >
           {broken === item.url ? (
-            <div className="rounded-xl bg-white/10 px-5 py-4 text-sm text-white/80">This {item.kind === "image" ? "photo" : "video"} couldn&apos;t be loaded.</div>
+            <div className="rounded-xl bg-white/10 px-5 py-4 text-sm text-white/80">{t(item.kind === "image" ? inbox.photoCouldntLoad : inbox.videoCouldntLoad)}</div>
           ) : item.kind === "image" ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
               key={item.url}
               src={item.url}
-              alt={item.name ?? "Photo"}
+              alt={item.name ?? t(inbox.photoAlt)}
               draggable={false}
               onError={() => setBroken(item.url)}
               className={`max-h-full max-w-full rounded-md object-contain shadow-2xl ${zoom.s > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"}`}
@@ -363,12 +369,12 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
         </div>
 
         {hasPrev && (
-          <button type="button" onClick={() => go(-1)} onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} aria-label="Previous" className={`${sideBtn} left-4 ${ui}`}>
+          <button type="button" onClick={() => go(-1)} onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} aria-label={t(inbox.previous)} className={`${sideBtn} left-4 ${ui}`}>
             <svg viewBox="0 0 24 24" className="size-6" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m15 18-6-6 6-6" /></svg>
           </button>
         )}
         {hasNext && (
-          <button type="button" onClick={() => go(1)} onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} aria-label="Next" className={`${sideBtn} right-4 ${ui}`}>
+          <button type="button" onClick={() => go(1)} onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} aria-label={t(common.next)} className={`${sideBtn} right-4 ${ui}`}>
             <svg viewBox="0 0 24 24" className="size-6" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m9 18 6-6-6-6" /></svg>
           </button>
         )}
@@ -379,7 +385,7 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
         {item.caption ? (
           <p className="mx-auto line-clamp-3 max-w-2xl text-sm whitespace-pre-wrap text-white/90">{item.caption}</p>
         ) : count > 1 ? (
-          <p className="text-xs text-white/50 sm:hidden">Swipe to see more</p>
+          <p className="text-xs text-white/50 sm:hidden">{t(inbox.swipeForMore)}</p>
         ) : null}
       </footer>
     </div>,

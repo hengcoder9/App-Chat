@@ -46,6 +46,8 @@ The first account is the **admin**. Admins see a shield icon in the left bar tha
   - `AUTH_SECRET` and `SETUP_CODE` stay in `.env.local`, because the app needs them before anyone can sign in.
 - **Users:** add people with a temporary password, switch them between **Admin** and **Member**, reset passwords (this signs them out everywhere) or delete them.
   You can't delete or demote yourself, and there is always at least one admin.
+  Each member shows their plan ("Trial, 2 days left", "Paid until 12 Jan 2027", "Lifetime", "Expired"); **Change plan** gives time (+3 days, +1/3/6/12 months), lifetime, or ends access now.
+- **Billing:** whether member payments are set up (and what to add), and every payment: time, member, plan, amount, status and the AnajakPay transaction id. See [Member plans](#member-plans-anajakpay-khqr).
 
 Everyone connects their own Telegram accounts and Facebook Pages (Settings) and sees only those chats, plus sample chats. A new member starts with an empty inbox.
 Admins see every chat, including the Telegram bot's (the bot is set up for the whole app), and can filter the inbox and dashboard by person.
@@ -91,6 +93,37 @@ While the Meta app is in *Development* mode this works for people with a role on
 Other people need Meta's App Review for `pages_messaging`. Pages can reply within 24 hours of the person's last message.
 You can also skip Facebook Login and set one `MESSENGER_PAGE_ACCESS_TOKEN` instead.
 
+## Member plans (AnajakPay KHQR)
+
+Members pay for the app with **KHQR** (ABA or any Cambodian bank app) through [AnajakPay](https://anajakpay.com). **Admins always have full access, free.**
+
+| Plan | Price (USD) |
+| --- | --- |
+| Free trial | 3 days |
+| 1 month | $5 |
+| 3 months | $13 |
+| 6 months | $24 |
+| 12 months | $45 (best value) |
+| Lifetime | $99 |
+
+- A new member's trial runs for 3 days from when their account was created. Members who existed before plans were added get 3 days from the first time the app sees them.
+- Months are calendar months, added after the current paid time (paying early stacks) or from now. Days left in a free trial aren't added to a paid plan (time an admin gives does go after the trial). Lifetime never ends. Nothing renews by itself.
+- When the trial or plan ends, the member's **chats lock** until they pay: the inbox and dashboard show the plans instead, and every chat API answers `402 {"error":"subscription_required"}`.
+  They can still sign in, see their plan, pay, edit their profile and password, sign out, sign out / disconnect accounts, and "Check & fix" a Page they already have. Their Telegram accounts and Pages **stay connected and keep syncing**, so nothing is lost; they can't connect new ones until they pay.
+  Pages receive messages through Meta's webhook as usual. Telegram accounts sync while any inbox is open, and the lock screen nudges the sync too; on Vercel there's no background process, so if nobody has the app open, a locked member's Telegram messages are fetched the next time someone does (recent chats only).
+- Paying: **Plan** (left menu or phone bar) → pick a plan → a KHQR code with a 3-minute countdown. Scan it with ABA or any bank app (on the same phone: **Download QR**, then scan it from your photos in the bank app). The page notices the payment by itself and unlocks without a reload. If the page was closed or reloaded in between (common on phones when switching to the bank app), the plans screen checks that member's recent payments again when it opens, so a payment whose callback never arrived is still found. Admins can also press **Check with AnajakPay** on a payment in Admin → Billing.
+- Members see a status pill in Settings and a note in the inbox when 2 days or less are left.
+
+**Setup:**
+
+1. In **Admin → Billing → AnajakPay keys**, enter your merchant profile ID (32 characters) and secret key. They're stored encrypted (like the other app keys), never shown again, and work right away. Alternatively set `ANAJAKPAY_PROFILE_ID` and `ANAJAKPAY_SECRET` in the server's environment (`.env.local` or Vercel); a value saved in Admin wins.
+2. In the AnajakPay dashboard (<https://dashboard.anajakpay.com/settings>) set the **Global Webhook URL** to `<PUBLIC_URL>/api/billing/callback` (Admin → Billing shows the exact address with a Copy button). It must be public HTTPS. The same address is also sent with each payment as its `success_url`. Leave the dashboard's custom **Webhook Payload** template empty: the app expects AnajakPay's standard callback body.
+3. Admin → Billing should now say "Payments are set up".
+
+Until both variables are set, members see "Payments aren't set up yet. Ask an admin." (trials and time given by an admin still work).
+
+How it's kept safe: prices live only on the server (`lib/billing.ts`); the browser sends a plan id, never an amount. Each payment has a random, unguessable transaction id. The callback is accepted only with a valid hash (made with your secret key), a payment in another currency or for less than the plan's price is recorded as **underpaid** and grants nothing, and each payment adds its time exactly once even when the callback and the status check arrive together. AnajakPay allows 50 requests a minute per merchant: the app stays under that, honours `Retry-After`, and lets a member make at most 5 QR codes in 10 minutes. Payments a status check marked paid but a later callback disagrees with (another currency or amount), or a payment made while the member already had lifetime access, are flagged **Needs a look** in Admin → Billing (a refund may be due).
+
 ## Login
 
 - Email and password login. Passwords are hashed with scrypt.
@@ -102,6 +135,7 @@ You can also skip Facebook Login and set one `MESSENGER_PAGE_ACCESS_TOKEN` inste
   After one account exists, setup is turned off.
 - Changing your password (Settings → Change password) signs out every other device.
 - More than 10 sign-in attempts in 15 minutes (per IP or per account) are refused until the 15 minutes are over.
+- The payment callback (`/api/billing/callback`) is public too; it only accepts calls signed with the AnajakPay secret key.
 - Webhook URLs (`/api/webhooks/*`) stay public, because Telegram and Meta must reach them. They're protected by their own secrets
   (Telegram: the webhook secret; Messenger: signatures checked with the App secret, required on Vercel).
 - Forgot your password? Stop the app, delete the `users` entry from `data/db.json` (on Vercel: the `users` collection in MongoDB), and restart to create the account again.
@@ -128,6 +162,7 @@ If a required variable is missing, the login page says which one (nothing falls 
    | `SETUP_CODE` | Required to create the first account (any secret phrase; enter it on the setup screen). |
    | `PUBLIC_URL` | Your production address, e.g. `https://chating.vercel.app`. Needed for the bot webhook and Facebook Login. |
    | API keys | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_BOT_TOKEN`, `MESSENGER_*`: here, or later on `/admin`. |
+   | `ANAJAKPAY_PROFILE_ID`, `ANAJAKPAY_SECRET` | Optional: member payments (see [Member plans](#member-plans-anajakpay-khqr)). |
 
    `TELEGRAM_WEBHOOK_SECRET` is optional (derived from `AUTH_SECRET` when empty). To receive Messenger messages, `MESSENGER_APP_SECRET` is required on Vercel.
 4. **Redeploy** after changing variables (they apply to new deployments only).
@@ -204,6 +239,7 @@ browser ─► POST /api/conversations/:id/messages ─► lib/send.ts ─► Te
 | `lib/files.ts` | Stored files: `data/` on one machine, private Vercel Blob on Vercel |
 | `lib/deploy-env.ts` | Checks the settings Vercel needs |
 | `lib/demo.ts` | Sample chats (`DEMO_MODE`) |
+| `lib/billing.ts`, `app/api/billing/*`, `components/Plans.tsx` | Member plans: prices, trial, access checks (`requireActiveUser`), AnajakPay KHQR payments and callback |
 | `lib/events.ts`, `app/api/updates` | Live updates: a shared event log the inbox polls |
 | `app/api/webhooks/*` | Webhook endpoints for Telegram and Messenger |
 | `components/Inbox.tsx` | The inbox UI |

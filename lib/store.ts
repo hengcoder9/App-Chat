@@ -2,7 +2,7 @@ import { onVercel, requireDeployEnv } from "./deploy-env";
 import { fileDriver } from "./store-file";
 import { mongoDriver } from "./store-mongo";
 import type { ConversationChange, Driver } from "./store-types";
-import type { Conversation, InboxEvent, Message, User } from "./types";
+import type { Conversation, InboxEvent, Message, Payment, Subscription, User } from "./types";
 
 export type { ConversationChange } from "./store-types";
 
@@ -71,6 +71,18 @@ export const kvSetIf = <T>(key: string, value: T, ttlMs: number, field: string, 
 export const kvDelIf = (key: string, field: string, equals: string | number): Promise<boolean> => run((x) => x.kvDelIf(key, field, equals));
 export const tryLease = (name: string, owner: string, ttlMs: number): Promise<boolean> => run((x) => x.tryLease(name, owner, ttlMs));
 export const releaseLease = (name: string, owner: string): Promise<void> => run((x) => x.releaseLease(name, owner));
+
+/** Members' subscriptions: change them only through lib/billing.ts (it holds the lease that keeps changes in order). */
+export const getSubscription = (userId: string): Promise<Subscription | undefined> => run((x) => x.getSubscription(userId));
+export const listSubscriptions = (): Promise<Subscription[]> => run((x) => x.listSubscriptions());
+export const addSubscriptionIfMissing = (s: Subscription): Promise<Subscription> => run((x) => x.addSubscriptionIfMissing(s));
+export const putSubscription = (s: Subscription): Promise<void> => run((x) => x.putSubscription(s));
+export const deleteSubscription = (userId: string): Promise<void> => run((x) => x.deleteSubscription(userId));
+
+/** KHQR payments (lib/billing.ts). listPayments: newest first. */
+export const getPayment = (id: string): Promise<Payment | undefined> => run((x) => x.getPayment(id));
+export const putPayment = (p: Payment): Promise<void> => run((x) => x.putPayment(p));
+export const listPayments = (limit: number, userId?: string): Promise<Payment[]> => run((x) => x.listPayments(limit, userId));
 
 export const appendEvent = (e: InboxEvent): Promise<number> => run((x) => x.appendEvent(e));
 export const eventsSince = (since: number, limit: number) => run((x) => x.eventsSince(since, limit));

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { upload } from "@vercel/blob/client";
-import type { AppStatus, Conversation, InboxEvent, Message, Platform, SessionUser, TgFolder } from "@/lib/types";
+import type { Access, AppStatus, BillingInfo, Conversation, InboxEvent, Message, Platform, SessionUser, TgFolder } from "@/lib/types";
 import { Icon, PlatformBadge, PlatformIcon, paths, platformName, platformText } from "./icons";
 import { SettingsPanel } from "./SettingsPanel";
 import { UserAvatar } from "./UserAvatar";
@@ -13,6 +13,16 @@ import MessageText from "./MessageText";
 import { MediaViewerProvider, useMediaItems } from "./MediaViewer";
 import { SideRail } from "./SideRail";
 import { ownerOf, type OwnerMaps } from "@/lib/owner-of";
+import { LockedView } from "./LockedView";
+import { LOCKED_EVENT, PlanEndingBanner, PlansPanel, fetchBilling, noteLocked } from "./Plans";
+import { useLang, useT } from "./LanguageProvider";
+import { formatDate, type Entry, type Lang, type Vars } from "@/lib/i18n";
+import { common } from "@/lib/i18n/common";
+import { inbox } from "@/lib/i18n/inbox";
+import { mediaLabel } from "@/lib/i18n/media";
+
+/** The translate function from useT(), handed to the helpers below that build messages outside a component. */
+type T = (entry: Entry, vars?: Vars) => string;
 
 type Filter = "all" | Platform;
 
@@ -48,22 +58,22 @@ function Avatar({ c, size = "size-11" }: { c: Conversation; size?: string }) {
   );
 }
 
-function shortTime(at: number) {
+function shortTime(at: number, lang: Lang) {
   const d = new Date(at);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return formatDate(lang, d, { hour: "2-digit", minute: "2-digit" });
   const diffDays = (now.getTime() - at) / 86_400_000;
-  if (diffDays < 6) return d.toLocaleDateString([], { weekday: "short" });
-  return d.toLocaleDateString([], { day: "numeric", month: "short" });
+  if (diffDays < 6) return formatDate(lang, d, { weekday: "short" });
+  return formatDate(lang, d, { day: "numeric", month: "short" });
 }
 
-function dayLabel(at: number) {
+function dayLabel(at: number, lang: Lang, t: T) {
   const d = new Date(at);
   const today = new Date();
   const yesterday = new Date(Date.now() - 86_400_000);
-  if (d.toDateString() === today.toDateString()) return "Today";
-  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
+  if (d.toDateString() === today.toDateString()) return t(common.today);
+  if (d.toDateString() === yesterday.toDateString()) return t(common.yesterday);
+  return formatDate(lang, d, { weekday: "long", day: "numeric", month: "long" });
 }
 
 /**
@@ -87,12 +97,20 @@ function inFolder(c: Conversation, f: TgFolder, open = false): boolean {
 /** How often the Telegram folders are asked for while the Telegram filter is open (the sync refreshes them every few minutes). */
 const FOLDERS_POLL_MS = 60_000;
 
-/** fetch() that sends the user back to /login when the session has expired. */
+/** Internal error markers thrown by api() (never shown: postJson turns them into translated text). */
+const NOT_SIGNED_IN = "Not signed in";
+const PLAN_ENDED = "Your plan has ended.";
+
+/** fetch() that sends the user back to /login when the session has expired, and to the plans when a member's plan has ended. */
 async function api(input: string, init?: RequestInit) {
   const r = await fetch(input, init);
   if (r.status === 401) {
     window.location.href = "/login";
-    throw new Error("Not signed in");
+    throw new Error(NOT_SIGNED_IN);
+  }
+  if (r.status === 402) {
+    noteLocked();
+    throw new Error(PLAN_ENDED);
   }
   return r;
 }
@@ -120,9 +138,6 @@ type SendResult = Sent | { error: string; uncertain?: boolean };
 
 /** A saved message may carry the placeholder id we sent along with it. */
 type WithClientId = Message & { clientId?: string };
-
-const UNCONFIRMED_TEXT = "The server didn't confirm this message. If it went through, it will show here in a moment; if not, send it again.";
-const UNCONFIRMED_FILE = "The server didn't confirm the file. Check the chat before sending it again: it may have gone through.";
 
 /**
  * How often open inboxes ask for changes: often while looked at, rarely in a background tab.
@@ -175,32 +190,81 @@ function storageName(name: string) {
 }
 
 /** POSTs JSON; resolves to the answer, or an error message (marked uncertain when it may have arrived). */
-async function postJson(url: string, body: unknown): Promise<SendResult> {
+async function postJson(url: string, body: unknown, t: T): Promise<SendResult> {
   // Offline: nothing can have reached the server, so it's safe to give the text back.
-  if (!navigator.onLine) return { error: "You're offline. Check your connection and try again." };
+  if (!navigator.onLine) return { error: t(inbox.youreOffline) };
   let r: Response;
   try {
     r = await api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   } catch (e) {
-    if ((e as Error).message === "Not signed in") return { error: "Your session has ended. Sign in again." };
+    if ((e as Error).message === NOT_SIGNED_IN) return { error: t(inbox.sessionEnded) };
+    // 402: refused before anything was done (the plans are shown instead).
+    if ((e as Error).message === PLAN_ENDED) return { error: t(inbox.planEnded) };
     // The connection dropped: the request may still have been handled.
-    return { error: "No answer from the server.", uncertain: true };
+    return { error: t(inbox.noAnswer), uncertain: true };
   }
   const data = (await r.json().catch(() => null)) as (Sent & { error?: string }) | null;
-  if (r.ok) return data ?? { error: "The server's answer was cut off.", uncertain: true };
+  if (r.ok) return data ?? { error: t(inbox.answerCutOff), uncertain: true };
   // 5xx (including a platform timeout): the work may have been done before it failed.
-  if (r.status >= 500) return { error: data?.error ?? `Server error (${r.status}).`, uncertain: true };
-  return { error: data?.error ?? `Couldn't send (${r.status}).` };
+  if (r.status >= 500) return { error: data?.error ?? t(inbox.serverError, { status: r.status }), uncertain: true };
+  return { error: data?.error ?? t(inbox.couldntSend, { status: r.status }) };
 }
 
-export default function Inbox({ user: initialUser }: { user: SessionUser }) {
+/**
+ * The inbox page. A member whose trial or plan has ended gets the plans instead (LockedView), also when a
+ * request answers 402 while the inbox is open; paying there opens the inbox without a reload.
+ */
+export default function Inbox({ user, billing }: { user: SessionUser; billing: BillingInfo }) {
+  const [info, setInfo] = useState(billing);
+  useEffect(() => {
+    const locked = () =>
+      void fetchBilling().then((b) =>
+        // Couldn't ask: the 402 already said the plan has ended.
+        setInfo((cur) => b ?? { ...cur, access: { ...cur.access, active: false, kind: "expired" } }),
+      );
+    window.addEventListener(LOCKED_EVENT, locked);
+    return () => window.removeEventListener(LOCKED_EVENT, locked);
+  }, []);
+  const setAccess = useCallback((access: Access) => setInfo((cur) => ({ ...cur, access })), []);
+  // Members: the plan again now and then (an inbox stays open for days), so the "ends soon" banner and the
+  // Settings pill stay current, and the chats lock (or a payment made elsewhere shows) without a reload.
+  const active = info.access.active;
+  const member = user.role !== "admin";
+  useEffect(() => {
+    if (!active || !member) return;
+    let last = Date.now();
+    const refresh = async () => {
+      if (document.visibilityState !== "visible" || Date.now() - last < 5 * 60_000) return;
+      last = Date.now();
+      const b = await fetchBilling();
+      if (b) setInfo(b);
+    };
+    const t = setInterval(() => void refresh(), 15 * 60_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [active, member]);
+  if (!info.access.active) return <LockedView user={user} info={info} onUnlocked={setAccess} />;
+  return <InboxMain user={user} billing={info} onAccess={setAccess} />;
+}
+
+function InboxMain({ user: initialUser, billing, onAccess }: { user: SessionUser; billing: BillingInfo; onAccess: (a: Access) => void }) {
+  const t = useT();
+  const { lang } = useLang();
   const [user, setUser] = useState(initialUser);
+  const isMember = user.role !== "admin";
+  /** Members: the Plan panel is open. */
+  const [showPlans, setShowPlans] = useState(false);
   const [conversations, setConversations] = useState<Record<string, Conversation>>({});
   const [messages, setMessages] = useState<Record<string, Message[]>>({});
   const [activeId, setActiveId] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   /** With several Telegram accounts: show only this one's chats (null: all). */
   const [tgAccount, setTgAccount] = useState<string | null>(null);
+  /** With several Facebook Pages: show only this one's Messenger chats (null: all). */
+  const [fbPage, setFbPage] = useState<string | null>(null);
   /** Admins, when chats belong to more than one person: show only this person's chats (null: everyone's). */
   const [member, setMember] = useState<string | null>(null);
   /** Telegram chat folders of each connected account (last answer kept), and the folder picked (null: all chats). */
@@ -302,6 +366,11 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     if (q.get("settings")) {
       setShowSettings(true);
       setFlash(q.get("fb"));
+      window.history.replaceState(null, "", "/");
+    }
+    // Opened from the Plan item of another page's menu (members).
+    if (q.get("plans")) {
+      if (isMember) setShowPlans(true);
       window.history.replaceState(null, "", "/");
     }
   }, []);
@@ -541,12 +610,12 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     const id = retryId ?? `local:${Date.now()}:${Math.random().toString(36).slice(2)}`;
     if (retryId) patchLocal(conv.id, id, { status: "sending", error: undefined });
     else putMessage({ id, conversationId: conv.id, platform: conv.platform, direction: "out", text, at: Date.now(), status: "sending" });
-    const res = await postJson(url, { text, clientId: id });
+    const res = await postJson(url, { text, clientId: id }, t);
     if ("error" in res) {
       // It may have been saved (even delivered): keep the bubble rather than invite a duplicate.
       // A poll that brings the saved message replaces it. A retry keeps its bubble too, so the text isn't lost.
       if (res.uncertain || retryId) {
-        patchLocal(conv.id, id, { status: "failed", error: res.uncertain ? UNCONFIRMED_TEXT : `Not sent: ${res.error}` });
+        patchLocal(conv.id, id, { status: "failed", error: res.uncertain ? t(inbox.unconfirmedText) : t(inbox.notSentReason, { error: res.error }) });
         return null;
       }
       // Turned down for sure: the text goes back in the box.
@@ -585,13 +654,13 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
         pathname = blob.pathname;
       } catch {
         checkSession();
-        return "The file didn't upload. Check your connection and try again.";
+        return t(inbox.fileDidntUpload);
       }
       onProgress(1);
       res = await postJson(url, {
         text: m.text,
         upload: { pathname, name: f.name, mime: f.type || "application/octet-stream", size: f.size, voice: m.voice, duration: m.duration, width: m.width, height: m.height },
-      });
+      }, t);
     } else {
       const form = new FormData();
       form.set("text", m.text);
@@ -602,10 +671,10 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
         form.set("width", String(m.width));
         form.set("height", String(m.height));
       }
-      res = await postForm(url, form, onProgress);
+      res = await postForm(url, form, onProgress, t);
     }
     // No answer: it may have gone through, so say so rather than invite a duplicate.
-    if ("error" in res) return res.uncertain ? UNCONFIRMED_FILE : res.error;
+    if ("error" in res) return res.uncertain ? t(inbox.unconfirmedFile) : res.error;
     // Messenger sends a file and its caption as two messages; this is the last one, the poll brings the other.
     applySent(res);
     return null;
@@ -644,13 +713,18 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   /** Short names of the Telegram accounts, when there is more than one (else empty: nothing to tell apart). */
   const tgNames = useMemo(() => {
     const list = status?.telegramUser.accounts ?? [];
-    return list.length > 1 ? list.map((a) => ({ id: a.id, owner: a.ownerId, name: (a.name ?? "Account").replace(/\s*\(.*\)$/, "") || "Account" })) : [];
-  }, [status]);
+    return list.length > 1 ? list.map((a) => ({ id: a.id, owner: a.ownerId, name: (a.name ?? t(inbox.account)).replace(/\s*\(.*\)$/, "") || t(inbox.account) })) : [];
+  }, [status, t]);
   /** The account chips: those of the person picked in the member filter, when they have more than one. */
   const tgAccounts = useMemo(() => {
     const list = memberOn ? tgNames.filter((a) => a.owner === memberOn) : tgNames;
     return list.length > 1 ? list : [];
   }, [tgNames, memberOn]);
+  /** The Page chips under Messenger: the connected Pages (of the person picked in the member filter), when there are several. */
+  const fbPages = useMemo(() => {
+    const list = (status?.messenger.pages ?? []).filter((p) => !memberOn || p.connectedBy === memberOn).map((p) => ({ id: p.id, name: p.name }));
+    return list.length > 1 ? list : [];
+  }, [status, memberOn]);
   const accountName = (c: Conversation) => (c.platform === "telegram" && c.source === "user" ? tgNames.find((a) => a.id === (c.accountId || "main"))?.name : undefined);
   /**
    * The account whose chat folders are shown: the picked account, or the only connected one. None with
@@ -675,10 +749,12 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     const acct = filter === "telegram" && tgAccounts.some((a) => a.id === tgAccount) ? tgAccount : null;
+    const page = filter === "messenger" && fbPages.some((p) => p.id === fbPage) ? fbPage : null;
     const list = all.filter(
       (c) =>
         (filter === "all" || c.platform === filter) &&
         (!acct || (c.source === "user" && (c.accountId || "main") === acct)) &&
+        (!page || c.accountId === page) &&
         (!folder || (ofFolderAcct(c) && inFolder(c, folder, c.id === activeId))) &&
         (!q || c.title.toLowerCase().includes(q) || c.lastText.toLowerCase().includes(q)),
     );
@@ -689,7 +765,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
       return i < 0 ? folder.pinned.length : i;
     };
     return list.sort((a, b) => rank(a) - rank(b));
-  }, [all, filter, query, tgAccount, tgAccounts, folder, ofFolderAcct, activeId]);
+  }, [all, filter, query, tgAccount, tgAccounts, fbPage, fbPages, folder, ofFolderAcct, activeId]);
 
   useEffect(() => {
     document.title = unreadTotal.all ? `(${unreadTotal.all}) Chating` : "Chating";
@@ -703,12 +779,22 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
     <div className="flex h-dvh overflow-hidden">
       {/* Rail (shared with Dashboard and Admin) */}
       <SideRail
-        active={showSettings ? "settings" : filter}
+        active={showSettings ? "settings" : showPlans ? "plan" : filter}
         isAdmin={user.role === "admin"}
         user={user}
         unread={unreadTotal}
-        onFilter={setFilter}
-        onSettings={() => setShowSettings(true)}
+        onFilter={(f) => {
+          setShowPlans(false);
+          setFilter(f);
+        }}
+        onSettings={() => {
+          setShowPlans(false);
+          setShowSettings(true);
+        }}
+        onPlan={() => {
+          setShowSettings(false);
+          setShowPlans(true);
+        }}
         settingsDot={Boolean(noneConnected)}
       />
 
@@ -716,17 +802,17 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
       <aside className={`${active ? "hidden md:flex" : "flex"} w-full shrink-0 flex-col border-r border-line bg-white md:w-[340px]`}>
         <div className="px-4 pt-4 pb-3">
           <div className="flex items-center justify-between">
-            <h1 className="text-xl font-bold tracking-tight">Chats</h1>
+            <h1 className="text-xl font-bold tracking-tight">{t(inbox.chats)}</h1>
             <div className="flex items-center gap-2">
               <span className={`flex items-center gap-1.5 text-xs ${live ? "text-emerald-600" : "text-muted"}`}>
                 <span className={`size-1.5 rounded-full ${live ? "bg-emerald-500" : "bg-gray-300"}`} />
-                {live ? "Live" : "Offline"}
+                {live ? t(inbox.live) : t(inbox.offline)}
               </span>
             </div>
           </div>
           <label className="mt-3 flex items-center gap-2 rounded-xl bg-paper px-3 py-2 text-sm focus-within:ring-2 focus-within:ring-messenger/30">
             <Icon d={paths.search} className="size-4 text-muted" />
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search chats" className="w-full bg-transparent outline-none placeholder:text-muted" />
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t(inbox.searchChats)} className="w-full bg-transparent outline-none placeholder:text-muted" />
           </label>
           <div className="-mx-4 mt-3 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]">
             {(["all", "messenger", "telegram"] as Filter[]).map((f) => (
@@ -736,14 +822,14 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
                 className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${filter === f ? "bg-ink text-white" : "bg-paper text-ink/70 hover:bg-line"}`}
               >
                 {f !== "all" && <PlatformIcon platform={f} className={`size-3.5 ${filter === f ? "text-white" : platformText(f)}`} />}
-                {f === "all" ? "All" : platformName(f)}
+                {f === "all" ? t(inbox.filterAll) : platformName(f)}
                 {unreadBy[f] > 0 && <span className={`rounded-full px-1.5 text-[10px] ${filter === f ? "bg-white/20" : "bg-white"}`}>{unreadBy[f]}</span>}
               </button>
             ))}
           </div>
           {owners.people.length > 0 && (
-            <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]" role="group" aria-label="Show chats of">
-              {[{ id: null as string | null, name: "Everyone" }, ...owners.people].map((p) => (
+            <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]" role="group" aria-label={t(inbox.showChatsOf)}>
+              {[{ id: null as string | null, name: t(inbox.everyone) }, ...owners.people].map((p) => (
                 <button
                   key={p.id ?? "everyone"}
                   onClick={() => {
@@ -763,7 +849,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
           )}
           {filter === "telegram" && tgAccounts.length > 0 && (
             <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]">
-              {[{ id: null as string | null, name: "All accounts" }, ...tgAccounts].map((a) => (
+              {[{ id: null as string | null, name: t(inbox.allAccounts) }, ...tgAccounts].map((a) => (
                 <button
                   key={a.id ?? "all"}
                   onClick={() => {
@@ -774,6 +860,20 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
                   className={`shrink-0 rounded-full border px-3 py-0.5 text-xs font-medium transition ${tgAccount === a.id ? "border-telegram bg-telegram/10 text-telegram" : "border-line text-ink/70 hover:bg-paper"}`}
                 >
                   {a.name}
+                </button>
+              ))}
+            </div>
+          )}
+          {filter === "messenger" && fbPages.length > 0 && (
+            <div className="-mx-4 mt-2 flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none]">
+              {[{ id: null as string | null, name: t(inbox.allPages) }, ...fbPages].map((p) => (
+                <button
+                  key={p.id ?? "all"}
+                  onClick={() => setFbPage(p.id)}
+                  title={p.name}
+                  className={`max-w-56 shrink-0 truncate rounded-full border px-3 py-0.5 text-xs font-medium transition ${fbPage === p.id ? "border-messenger bg-messenger/10 text-messenger" : "border-line text-ink/70 hover:bg-paper"}`}
+                >
+                  {p.name}
                 </button>
               ))}
             </div>
@@ -789,7 +889,7 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
                     onClick={() => setTgFolder(f ? { acct: folderAcct, id: f.id } : null)}
                     className={`flex shrink-0 items-center gap-1 rounded-full border px-3 py-0.5 text-xs font-medium transition ${on ? "border-telegram bg-telegram/10 text-telegram" : "border-line text-ink/70 hover:bg-paper"}`}
                   >
-                    {f ? `${f.emoticon ? `${f.emoticon} ` : ""}${f.title}` : "All chats"}
+                    {f ? `${f.emoticon ? `${f.emoticon} ` : ""}${f.title}` : t(inbox.allChats)}
                     {unread > 0 && <span className={`rounded-full px-1.5 text-[10px] ${on ? "bg-telegram/15" : "bg-paper"}`}>{unread}</span>}
                   </button>
                 );
@@ -798,9 +898,12 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
           )}
         </div>
 
+        {isMember && <PlanEndingBanner access={billing.access} onPlans={() => setShowPlans(true)} />}
+
         {noneConnected && (
           <button onClick={() => setShowSettings(true)} className="mx-3 mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-left text-xs text-amber-900 hover:bg-amber-100">
-            <b>No accounts connected yet.</b> {status.demo ? "You're seeing sample chats. " : ""}Open <u>Settings</u> to connect your Telegram accounts and Facebook Pages.
+            <b>{t(inbox.noAccountsTitle)}</b> {Object.values(conversations).some((c) => c.demo) ? `${t(inbox.sampleChatsNote)} ` : ""}
+            {t(inbox.openSettingsBefore)} <u>{t(common.settings)}</u> {t(inbox.openSettingsAfter)}
           </button>
         )}
 
@@ -815,10 +918,10 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className={`truncate text-[15px] ${c.unread ? "font-semibold" : "font-medium"}`}>{c.title}</span>
-                    <span className={`shrink-0 text-[11px] ${c.unread ? "font-semibold text-messenger" : "text-muted"}`}>{shortTime(c.lastAt)}</span>
+                    <span className={`shrink-0 text-[11px] ${c.unread ? "font-semibold text-messenger" : "text-muted"}`}>{shortTime(c.lastAt, lang)}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className={`truncate text-[13px] ${c.unread ? "text-ink" : "text-muted"}`}>{c.lastText || " "}</span>
+                    <span className={`font-chat truncate text-[13px] ${c.unread ? "text-ink" : "text-muted"}`}>{mediaLabel(lang, c.lastText) || " "}</span>
                     {c.unread > 0 && <span className="grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-messenger px-1.5 text-[11px] font-semibold text-white">{c.unread}</span>}
                   </div>
                 </div>
@@ -827,29 +930,33 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
           ))}
           {visible.length === 0 && (
             <li className="px-4 py-16 text-center text-sm text-muted">{query
-                ? "No chats match your search."
+                ? t(inbox.emptySearch)
                 : folder
-                  ? "No chats in this folder."
+                  ? t(inbox.emptyFolder)
                   : noneConnected
-                    ? "No chats yet. Connect a Telegram account or Facebook Page in Settings, and their chats will appear here."
-                    : "No chats yet. Messages will appear here as soon as someone writes to you."}</li>
+                    ? t(inbox.emptyNotConnected)
+                    : t(inbox.emptyConnected)}</li>
           )}
         </ul>
 
         {/* Phones: the side rail is hidden, so its links live in a bottom bar. */}
         <nav className="pb-bar flex shrink-0 gap-1 border-t border-line/70 bg-white/85 px-3 pt-2 backdrop-blur-xl backdrop-saturate-150 sm:hidden">
-          <TabLink label="Chats" active onClick={() => setFilter("all")} badge={unreadTotal.all}>
+          <TabLink label={t(inbox.navChats)} active onClick={() => setFilter("all")} badge={unreadTotal.all}>
             <Icon d={paths.inbox} className="size-6" />
           </TabLink>
-          <TabLink label="Dashboard" href="/dashboard">
+          <TabLink label={t(inbox.navDashboard)} href="/dashboard">
             <Icon d={paths.chart} className="size-6" />
           </TabLink>
-          {user.role === "admin" && (
-            <TabLink label="Admin" href="/admin">
+          {user.role === "admin" ? (
+            <TabLink label={t(inbox.navAdmin)} href="/admin">
               <Icon d={paths.shield} className="size-6" />
             </TabLink>
+          ) : (
+            <TabLink label={t(inbox.navPlan)} onClick={() => setShowPlans(true)}>
+              <Icon d={paths.card} className="size-6" />
+            </TabLink>
           )}
-          <TabLink label="Settings" onClick={() => setShowSettings(true)} dot={noneConnected ? "amber" : undefined}>
+          <TabLink label={t(common.settings)} onClick={() => setShowSettings(true)} dot={noneConnected ? "amber" : undefined}>
             <UserAvatar name={user.name} src={user.avatarUrl} className="size-6 text-[10px]" />
           </TabLink>
         </nav>
@@ -875,14 +982,36 @@ export default function Inbox({ user: initialUser }: { user: SessionUser }) {
                 <span className="grid size-14 place-items-center rounded-2xl bg-messenger text-white shadow-lg ring-4 ring-paper"><PlatformIcon platform="messenger" className="size-7" /></span>
                 <span className="grid size-14 place-items-center rounded-2xl bg-telegram text-white shadow-lg ring-4 ring-paper"><PlatformIcon platform="telegram" className="size-7" /></span>
               </div>
-              <h2 className="mt-5 text-lg font-semibold">All your chats, one inbox</h2>
-              <p className="mt-1 max-w-sm text-sm text-muted">Pick a conversation to read and reply. Replies go back through the app the message came from.</p>
+              <h2 className="mt-5 text-lg font-semibold">{t(inbox.welcomeTitle)}</h2>
+              <p className="mt-1 max-w-sm text-sm text-muted">{t(inbox.welcomeText)}</p>
             </div>
           </div>
         )}
       </main>
 
-      {showSettings && <SettingsPanel user={user} status={status} flash={flash} onClose={() => { setShowSettings(false); setFlash(null); }} onRefresh={loadStatus} onUserChange={setUser} />}
+      {showSettings && (
+        <SettingsPanel
+          user={user}
+          status={status}
+          flash={flash}
+          access={isMember ? billing.access : null}
+          onPlans={
+            isMember
+              ? () => {
+                  setShowSettings(false);
+                  setShowPlans(true);
+                }
+              : undefined
+          }
+          onClose={() => {
+            setShowSettings(false);
+            setFlash(null);
+          }}
+          onRefresh={loadStatus}
+          onUserChange={setUser}
+        />
+      )}
+      {showPlans && isMember && <PlansPanel info={billing} onClose={() => setShowPlans(false)} onAccess={onAccess} />}
     </div>
   );
 }
@@ -909,7 +1038,7 @@ function TabLink({ label, href, onClick, active, badge, dot, children }: { label
 }
 
 /** Uploads form data with progress (fetch can't report upload progress). Resolves to the answer or an error message. */
-function postForm(url: string, form: FormData, onProgress: (p: number) => void): Promise<SendResult> {
+function postForm(url: string, form: FormData, onProgress: (p: number) => void, t: T): Promise<SendResult> {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     /** The whole file reached the server: from then on a dropped connection may still have sent it. */
@@ -920,7 +1049,11 @@ function postForm(url: string, form: FormData, onProgress: (p: number) => void):
     xhr.onload = () => {
       if (xhr.status === 401) {
         window.location.href = "/login";
-        return resolve({ error: "Not signed in" });
+        return resolve({ error: t(common.notSignedIn) });
+      }
+      if (xhr.status === 402) {
+        noteLocked();
+        return resolve({ error: t(inbox.planEnded) });
       }
       let body: (Sent & { error?: string }) | null = null;
       try {
@@ -930,11 +1063,11 @@ function postForm(url: string, form: FormData, onProgress: (p: number) => void):
       }
       if (xhr.status >= 200 && xhr.status < 300) return resolve(body ?? {});
       // 413 without our JSON: the hosting platform refused the request before it reached the app.
-      const fallback = xhr.status === 413 ? "That file is too big to upload to this server." : `Upload failed (${xhr.status}).`;
+      const fallback = xhr.status === 413 ? t(inbox.fileTooBigForServer) : t(inbox.uploadFailedStatus, { status: xhr.status });
       // 5xx (including a platform timeout): the file may have been sent before it failed.
       resolve({ error: body?.error ?? fallback, uncertain: xhr.status >= 500 });
     };
-    xhr.onerror = () => resolve({ error: "Upload failed. Check your connection.", uncertain: uploaded });
+    xhr.onerror = () => resolve({ error: t(inbox.uploadFailedConnection), uncertain: uploaded });
     xhr.send(form);
   });
 }
@@ -958,6 +1091,8 @@ function ChatView({
   onRetry: (m: Message) => void;
   onDiscard: (m: Message) => void;
 }) {
+  const t = useT();
+  const { lang } = useLang();
   const scroller = useRef<HTMLDivElement>(null);
   const addFile = useRef<((f: File) => void) | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -987,7 +1122,7 @@ function ChatView({
 
   const outBubble = c.platform === "telegram" ? "bg-telegram text-white" : "bg-messenger text-white";
   // The chat's photos and videos, for the full-screen viewer (opened from a photo or a video's expand button).
-  const senderOf = useCallback((m: Message) => (m.direction === "out" ? "You" : m.senderName || c.title), [c.title]);
+  const senderOf = useCallback((m: Message) => (m.direction === "out" ? t(inbox.you) : m.senderName || c.title), [c.title, t]);
   const media = useMediaItems(messages, senderOf);
 
   return (
@@ -995,7 +1130,7 @@ function ChatView({
     {/* The whole chat (messages, header and message box) accepts a dropped file. */}
     <div {...dropProps} className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center gap-2.5 border-b border-line bg-white px-2 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
-        <button onClick={onBack} className="grid size-10 shrink-0 place-items-center rounded-lg text-muted hover:bg-paper md:hidden" aria-label="Back">
+        <button onClick={onBack} className="grid size-10 shrink-0 place-items-center rounded-lg text-muted hover:bg-paper md:hidden" aria-label={t(common.back)}>
           <Icon d={paths.back} />
         </button>
         <Avatar c={c} size="size-10" />
@@ -1003,21 +1138,21 @@ function ChatView({
           <div className="truncate font-semibold">{c.title}</div>
           <div className="truncate text-xs text-muted">
             {c.subtitle}
-            {accountName && <span className="sm:hidden"> · via {accountName}</span>}
+            {accountName && <span className="sm:hidden"> · {t(inbox.viaAccount, { name: accountName })}</span>}
           </div>
         </div>
         {/* Phones show only the icon, so the chat name gets the room. */}
         <span title={platformName(c.platform)} className={`flex shrink-0 items-center gap-1.5 rounded-full p-1.5 text-xs font-medium sm:px-2.5 sm:py-1 ${c.platform === "telegram" ? "bg-telegram/10 text-telegram" : "bg-messenger/10 text-messenger"}`}>
           <PlatformIcon platform={c.platform} className="size-3.5" />
           <span className="hidden sm:inline">{platformName(c.platform)}</span>
-          {c.demo && <span className="hidden text-muted sm:inline">· sample</span>}
-          {c.platform === "telegram" && !c.demo && <span className="hidden opacity-70 sm:inline">· {c.source === "user" ? accountName ?? "account" : "bot"}</span>}
+          {c.demo && <span className="hidden text-muted sm:inline">· {t(inbox.sample)}</span>}
+          {c.platform === "telegram" && !c.demo && <span className="hidden opacity-70 sm:inline">· {c.source === "user" ? accountName ?? t(inbox.sourceAccount) : t(inbox.sourceBot)}</span>}
         </span>
       </header>
 
       <div ref={scroller} className={`scroll-thin relative flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-8 ${dragging ? "bg-messenger/5 ring-2 ring-messenger/40 ring-inset" : ""}`}>
-        {dragging && <div className="pointer-events-none sticky top-2 z-10 mx-auto w-fit rounded-full bg-white px-4 py-1.5 text-sm font-medium text-ink shadow">Drop to attach</div>}
-        {!messages && <div className="py-10 text-center text-sm text-muted">Loading…</div>}
+        {dragging && <div className="pointer-events-none sticky top-2 z-10 mx-auto w-fit rounded-full bg-white px-4 py-1.5 text-sm font-medium text-ink shadow">{t(inbox.dropToAttach)}</div>}
+        {!messages && <div className="py-10 text-center text-sm text-muted">{t(common.loading)}</div>}
         {messages?.map((m, i) => {
           const prev = messages[i - 1];
           const next = messages[i + 1];
@@ -1028,7 +1163,7 @@ function ChatView({
             <div key={m.id}>
               {newDay && (
                 <div className="my-4 text-center">
-                  <span className="rounded-full bg-white px-3 py-1 text-[11px] font-medium text-muted shadow-sm">{dayLabel(m.at)}</span>
+                  <span className="rounded-full bg-white px-3 py-1 text-[11px] font-medium text-muted shadow-sm">{dayLabel(m.at, lang, t)}</span>
                 </div>
               )}
               <div className={`animate-pop flex ${out ? "justify-end" : "justify-start"} ${groupedWithNext ? "mb-0.5" : "mb-3"}`}>
@@ -1036,16 +1171,16 @@ function ChatView({
                   {m.senderName && !out && (!prev || prev.senderName !== m.senderName || newDay) && <div className="mb-0.5 ml-3 text-[11px] font-medium text-muted">{m.senderName}</div>}
                   <div className={`rounded-2xl px-3.5 py-2 text-[14.5px] leading-snug shadow-sm ${out ? `${outBubble} rounded-br-md` : "rounded-bl-md bg-white"} ${m.status === "failed" ? "opacity-60" : ""}`}>
                     {m.attachments?.map((a, k) => <AttachmentView key={k} a={a} out={out} />)}
-                    {m.text && <MessageText text={m.text} className="break-words whitespace-pre-wrap" />}
+                    {m.text && <MessageText text={m.text} className="font-chat break-words whitespace-pre-wrap" />}
                     <div className={`mt-0.5 flex items-center justify-end gap-1 text-[10.5px] ${out ? "text-white/70" : "text-muted"}`}>
-                      {new Date(m.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      {formatDate(lang, m.at, { hour: "2-digit", minute: "2-digit" })}
                       {out && m.status === "sending" && <Icon d={paths.clock} className="size-3" />}
                       {out && m.status === "sent" && <Icon d={paths.check} className="size-3" />}
                     </div>
                   </div>
                   {m.status === "failed" && !isLocal(m) && (
                     <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-rose-600">
-                      <Icon d={paths.alert} className="size-3.5" /> Not sent{m.error ? `: ${m.error}` : ""}
+                      <Icon d={paths.alert} className="size-3.5" /> {m.error ? t(inbox.notSentReason, { error: m.error }) : t(inbox.notSent)}
                     </div>
                   )}
                   {m.status === "failed" && isLocal(m) && (
@@ -1055,8 +1190,8 @@ function ChatView({
                         <span>{m.error}</span>
                       </span>
                       <span className="mt-0.5 flex justify-end gap-3">
-                        <button onClick={() => onRetry(m)} className="font-medium underline-offset-2 hover:underline">Send again</button>
-                        <button onClick={() => onDiscard(m)} className="text-muted underline-offset-2 hover:underline">Remove</button>
+                        <button onClick={() => onRetry(m)} className="font-medium underline-offset-2 hover:underline">{t(inbox.sendAgain)}</button>
+                        <button onClick={() => onDiscard(m)} className="text-muted underline-offset-2 hover:underline">{t(common.remove)}</button>
                       </span>
                     </div>
                   )}

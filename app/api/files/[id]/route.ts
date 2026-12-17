@@ -1,4 +1,4 @@
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { serveStored } from "@/lib/files";
 import { canSee, legacyFilesOwner } from "@/lib/ownership";
 import { getConversation } from "@/lib/store";
@@ -9,7 +9,7 @@ import { findUpload } from "@/lib/uploads";
  * that was recorded: admins, and the first admin who got all older chats (see lib/ownership.ts).
  */
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   const f = await findUpload((await ctx.params).id);
   if (!f || !(await mayOpen(auth, f))) return new Response("Not found", { status: 404 });

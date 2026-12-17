@@ -7,12 +7,15 @@ import type { SessionUser } from "@/lib/types";
 import { Icon, paths } from "./icons";
 import { UserAvatar } from "./UserAvatar";
 import { useBlockFileDrop } from "./useBlockFileDrop";
+import { Billing } from "./admin/Billing";
 import { Connections } from "./admin/Connections";
 import { DataSection } from "./admin/DataSection";
 import { connectionsSummary } from "./admin/health";
 import { Overview } from "./admin/Overview";
 import { Users } from "./admin/Users";
-import { Dot, SectionLink, getList, getObject, mb, num, ring, sectionOf, useResource, type AdminUser, type DataInfo, type Section, type StatusInfo, type Summary, type Tone } from "./admin/shared";
+import { useT } from "./LanguageProvider";
+import { admin as A } from "@/lib/i18n/admin";
+import { Dot, SectionLink, getList, getObject, mb, ring, useNum, sectionOf, useResource, type AdminUser, type DataInfo, type Section, type StatusInfo, type Summary, type Tone } from "./admin/shared";
 
 /*
  * Admin: a page header, a section menu (a column on wider screens, a scrolling row on phones) and the
@@ -32,6 +35,8 @@ interface NavItem {
 
 export default function AdminPanel({ me }: { me: SessionUser }) {
   useBlockFileDrop();
+  const t = useT();
+  const num = useNum();
   const section = sectionOf(useSearchParams().get("section"));
 
   const status = useResource(() => getObject<StatusInfo>("/api/status"));
@@ -54,34 +59,40 @@ export default function AdminPanel({ me }: { me: SessionUser }) {
     document.querySelector<HTMLElement>("#admin-section [data-section-heading]")?.focus({ preventScroll: true });
   }, [section, reloadUsers, reloadData, dataIdle, usersLoading, dataLoading]);
 
-  const conn = status.data ? connectionsSummary(status.data) : null;
+  const conn = status.data ? connectionsSummary(status.data, t) : null;
   const admins = users.data?.filter((u) => u.role === "admin").length ?? 0;
   const items: NavItem[] = [
-    { id: "overview", label: "Overview", icon: paths.grid, meta: conn ? { text: conn.issues ? conn.text : conn.working ? "All good" : "Nothing set up yet", short: conn.issues ? String(conn.issues) : undefined, tone: conn.issues ? conn.tone : conn.working ? "ok" : "off" } : status.error ? { text: "Couldn't check" } : undefined },
-    { id: "connections", label: "Connections", icon: paths.plug, meta: conn ? { text: conn.text, tone: conn.tone } : status.error ? { text: "Couldn't check" } : undefined },
-    { id: "users", label: "Users", icon: paths.users, meta: users.data ? { text: `${users.data.length} user${users.data.length === 1 ? "" : "s"} · ${admins} admin${admins === 1 ? "" : "s"}`, short: String(users.data.length) } : users.error ? { text: "Couldn't load" } : undefined },
+    { id: "overview", label: t(A.navOverview), icon: paths.grid, meta: conn ? { text: conn.issues ? conn.text : conn.working ? t(A.allGood) : t(A.nothingSetUpYet), short: conn.issues ? String(conn.issues) : undefined, tone: conn.issues ? conn.tone : conn.working ? "ok" : "off" } : status.error ? { text: t(A.couldntCheck) } : undefined },
+    { id: "connections", label: t(A.navConnections), icon: paths.plug, meta: conn ? { text: conn.text, tone: conn.tone } : status.error ? { text: t(A.couldntCheck) } : undefined },
+    { id: "users", label: t(A.navUsers), icon: paths.users, meta: users.data ? { text: `${t(users.data.length === 1 ? A.usersOne : A.usersMany, { count: users.data.length })} · ${t(admins === 1 ? A.adminsOne : A.adminsMany, { count: admins })}`, short: String(users.data.length) } : users.error ? { text: t(A.couldntLoad) } : undefined },
+    {
+      id: "billing",
+      label: t(A.navBilling),
+      icon: paths.card,
+      meta: status.data?.billing ? (status.data.billing.configured ? { text: t(A.paymentsSetUp), tone: "ok" } : { text: t(A.paymentsNotSetUp), short: "!", tone: "warn" }) : status.error ? { text: t(A.couldntCheck) } : undefined,
+    },
     // Not counted until Overview or Data is opened: the line stays empty rather than looking like it's loading.
-    { id: "data", label: "Data", icon: paths.database, meta: data.data ? { text: `${num(data.data.chats)} chats · ${mb(data.data.files.bytes)}` } : data.error ? { text: "Couldn't load" } : data.idle ? { text: "" } : undefined },
+    { id: "data", label: t(A.navData), icon: paths.database, meta: data.data ? { text: `${t(data.data.chats === 1 ? A.chatsOne : A.chatsMany, { count: num(data.data.chats) })} · ${mb(data.data.files.bytes)}` } : data.error ? { text: t(A.couldntLoad) } : data.idle ? { text: "" } : undefined },
   ];
 
   return (
     <div className="min-h-dvh">
       <header className="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur md:static md:bg-white">
         <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 pt-3 pb-3 sm:px-6 md:py-5">
-          <Link href="/" className={`-ml-2.5 grid size-11 shrink-0 place-items-center rounded-xl text-muted hover:bg-paper sm:hidden ${ring}`} aria-label="Back to inbox">
+          <Link href="/" className={`-ml-2.5 grid size-11 shrink-0 place-items-center rounded-xl text-muted hover:bg-paper sm:hidden ${ring}`} aria-label={t(A.backToInbox)}>
             <Icon d={paths.back} />
           </Link>
           <span className="hidden size-11 shrink-0 place-items-center rounded-2xl bg-ink text-white sm:grid">
             <Icon d={paths.shield} className="size-5" />
           </span>
           <div className="min-w-0 flex-1">
-            <h1 className="text-lg font-bold tracking-tight sm:text-2xl">Admin</h1>
-            <p className="hidden truncate text-sm text-muted sm:block">Manage connections, users and stored data for everyone on this inbox.</p>
+            <h1 className="text-lg font-bold tracking-tight sm:text-2xl">{t(A.title)}</h1>
+            <p className="hidden truncate text-sm text-muted sm:block">{t(A.subtitle)}</p>
           </div>
           <div className="hidden min-w-0 items-center gap-2 rounded-full border border-line bg-white py-1 pr-3.5 pl-1 shadow-sm sm:flex" title={me.email}>
             <UserAvatar name={me.name} src={me.avatarUrl} className="size-8 text-[11px]" />
             <div className="min-w-0 leading-tight">
-              <div className="text-[11px] text-muted">Signed in as</div>
+              <div className="text-[11px] text-muted">{t(A.signedInAs)}</div>
               <div className="max-w-[14rem] truncate text-sm font-medium">{me.email}</div>
             </div>
           </div>
@@ -95,9 +106,11 @@ export default function AdminPanel({ me }: { me: SessionUser }) {
           {section === "overview" ? (
             <Overview summary={summary} />
           ) : section === "connections" ? (
-            <Connections onChanged={() => void status.reload()} />
+            <Connections onChanged={() => void status.reload()} billing={status.data?.billing} />
           ) : section === "users" ? (
             <Users users={users} />
+          ) : section === "billing" ? (
+            <Billing />
           ) : (
             <DataSection data={data} />
           )}
@@ -109,8 +122,9 @@ export default function AdminPanel({ me }: { me: SessionUser }) {
 
 /** Wider screens: a column of sections, each with a short status line. */
 function SideNav({ items, section }: { items: NavItem[]; section: Section }) {
+  const t = useT();
   return (
-    <nav aria-label="Admin sections" className="sticky top-6 hidden w-[220px] shrink-0 md:block">
+    <nav aria-label={t(A.adminSections)} className="sticky top-6 hidden w-[220px] shrink-0 md:block">
       <ul className="space-y-1">
         {items.map((it) => {
           const active = it.id === section;
@@ -152,8 +166,9 @@ function PhoneNav({ items, section }: { items: NavItem[]; section: Section }) {
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [section]);
+  const t = useT();
   return (
-    <nav aria-label="Admin sections" className="md:hidden">
+    <nav aria-label={t(A.adminSections)} className="md:hidden">
       {/* relative: keeps the pills' absolutely positioned screen-reader labels inside this scrolling row (else they widen the page). */}
       <ul className="relative mx-auto flex max-w-6xl gap-2 overflow-x-auto px-4 pb-3 [scrollbar-width:none] sm:px-6 [&::-webkit-scrollbar]:hidden">
         {items.map((it) => {

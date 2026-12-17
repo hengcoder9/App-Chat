@@ -202,3 +202,118 @@ export interface SessionUser {
   /** Versioned URL of the profile photo, if there is one. */
   avatarUrl?: string;
 }
+
+/* ---------------- Subscriptions (members pay with AnajakPay KHQR; admins never pay) ---------------- */
+
+export type PlanId = "1m" | "3m" | "6m" | "12m" | "lifetime";
+
+/** A plan as the browser sees it (prices come from lib/billing.ts only). */
+export interface PlanView {
+  id: PlanId;
+  label: string;
+  months?: number;
+  lifetime?: boolean;
+  priceUsd: number;
+  /** Price per month, for the plan cards (none for lifetime). */
+  perMonthUsd?: number;
+  bestValue?: boolean;
+}
+
+/**
+ * A member's time, stored on its own (not on the User), so a profile edit can never write back an old copy
+ * over a payment that was just granted. Changed only under the lease "billing-sub-<userId>" (lib/billing.ts).
+ */
+export interface Subscription {
+  userId: string;
+  /** End of the free trial. */
+  trialUntil: number;
+  /** End of paid (or admin-given) time. */
+  paidUntil?: number;
+  lifetime?: boolean;
+  /** Ids of the payments already added to this subscription (most recent last), so none is ever added twice. */
+  applied?: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type PaymentStatus = "pending" | "paid" | "underpaid" | "expired" | "failed";
+
+/** One KHQR payment. id is our transaction_id at AnajakPay. No secrets are stored here. */
+export interface Payment {
+  id: string;
+  userId: string;
+  plan: PlanId;
+  amountUsd: number;
+  status: PaymentStatus;
+  createdAt: number;
+  /** When the QR code stops being valid (about 3 minutes after it was made). */
+  expiresAt: number;
+  /** The KHQR (EMV) text and AnajakPay's hosted image of it, to show the same QR again. */
+  qr?: string;
+  qrUrl?: string;
+  paidAt?: number;
+  /** When the time was added to the member's subscription (exactly once). */
+  appliedAt?: number;
+  /** The plan's end after it was added (lifetime: grantedLifetime). */
+  grantedUntil?: number;
+  grantedLifetime?: boolean;
+  /** How we learned it was paid. */
+  source?: "callback" | "poll";
+  /** What the gateway reported. */
+  paidAmount?: string;
+  currency?: string;
+  md5?: string;
+  externalRef?: string;
+  bakonghash?: string;
+  sender?: string;
+  /** Why it failed or was not granted. */
+  error?: string;
+  /**
+   * Something an admin should look at although the payment went through: e.g. paid while the member already had
+   * lifetime access (a refund?), or a callback that reported another currency or amount than the status check did.
+   */
+  review?: string;
+}
+
+/** What a user may do right now. Admins are always active. */
+export interface Access {
+  role: "admin" | "member";
+  active: boolean;
+  kind: "admin" | "trial" | "paid" | "lifetime" | "expired";
+  /** End of the current trial / plan (or when it ended, for expired). */
+  until?: number;
+  /** Whole days left (rounded up), while trial or paid. */
+  daysLeft?: number;
+  /** Expired after only the free trial (never had paid time). */
+  trialEnded?: boolean;
+}
+
+/** GET /api/billing. */
+export interface BillingInfo {
+  access: Access;
+  plans: PlanView[];
+  /** Payments can be made (AnajakPay keys are set on the server). */
+  setUp: boolean;
+  trialDays: number;
+  /**
+   * The member's latest payment that is still open: a QR that may still be paid (or was paid at the last second),
+   * or one paid whose time is being added. The plans screen keeps checking it, so a payment made while the page
+   * was closed is still picked up.
+   */
+  openPayment?: PaymentView;
+}
+
+/** A payment as its owner (or an admin) sees it. */
+export interface PaymentView {
+  id: string;
+  plan: PlanId;
+  planLabel: string;
+  amountUsd: number;
+  status: PaymentStatus;
+  createdAt: number;
+  expiresAt: number;
+  paidAt?: number;
+  grantedUntil?: number;
+  grantedLifetime?: boolean;
+  error?: string;
+}

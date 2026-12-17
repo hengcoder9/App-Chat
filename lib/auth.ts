@@ -4,6 +4,8 @@ import { SESSION_COOKIE, createSessionToken, sessionCookie, verifySessionToken }
 import { loadSettings } from "./config";
 import { countUsers, findUserByEmail, getUser, kvDel, kvIncr, listUsers, putUser } from "./store";
 import type { SessionUser, User } from "./types";
+import { server } from "./i18n/server";
+import { trs } from "./i18n/server-lang";
 
 /* ---------- passwords (scrypt, built into Node) ---------- */
 
@@ -153,14 +155,14 @@ export async function getCurrentUser(): Promise<SessionUser | null> {
 
 /** For API routes: returns the user, or a 401 response to send back. */
 export async function requireUser(): Promise<SessionUser | Response> {
-  return (await getCurrentUser()) ?? Response.json({ error: "Not signed in" }, { status: 401 });
+  return (await getCurrentUser()) ?? Response.json({ error: await trs(server.notSignedIn) }, { status: 401 });
 }
 
 /** For admin-only API routes: the admin, or a 401/403 response to send back. */
 export async function requireAdmin(): Promise<SessionUser | Response> {
   const u = await getCurrentUser();
-  if (!u) return Response.json({ error: "Not signed in" }, { status: 401 });
-  if (u.role !== "admin") return Response.json({ error: "Only admins can do this." }, { status: 403 });
+  if (!u) return Response.json({ error: await trs(server.notSignedIn) }, { status: 401 });
+  if (u.role !== "admin") return Response.json({ error: await trs(server.onlyAdmins) }, { status: 403 });
   return u;
 }
 

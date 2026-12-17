@@ -6,6 +6,12 @@ import type { Stats, Totals } from "@/lib/stats";
 import type { Platform } from "@/lib/types";
 import { Icon, PlatformIcon, paths, platformName } from "./icons";
 import { useBlockFileDrop } from "./useBlockFileDrop";
+import { useLang, useT } from "./LanguageProvider";
+import { formatDate, formatNumber, type Entry, type Lang } from "@/lib/i18n";
+import { common } from "@/lib/i18n/common";
+import { dashboard as ds } from "@/lib/i18n/dashboard";
+
+type T = ReturnType<typeof useT>;
 
 /* Series colours = the platform colours used everywhere else in the app (validated as a CVD-safe pair). */
 const SERIES: { key: Platform; color: string }[] = [
@@ -16,22 +22,23 @@ const SERIES: { key: Platform; color: string }[] = [
 const RAMP = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
 const EMPTY_CELL = "#f1f3f5";
 const GRID = "#eceef1";
-const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/** Heatmap row labels (narrow column) and the weekday names used in tooltips, Monday first. */
+const DAYS_SHORT: Entry[] = [ds.dayMonShort, ds.dayTueShort, ds.dayWedShort, ds.dayThuShort, ds.dayFriShort, ds.daySatShort, ds.daySunShort];
+const DAYS: Entry[] = [ds.dayMon, ds.dayTue, ds.dayWed, ds.dayThu, ds.dayFri, ds.daySat, ds.daySun];
 
 type Period = 7 | 30 | 90;
 type PlatformFilter = Platform | "all";
 
-const nf = new Intl.NumberFormat();
 const pct = (x: number) => `${Math.round(x * 100)}%`;
-function duration(min: number | null) {
+function duration(t: T, min: number | null) {
   if (min === null) return "–";
-  if (min < 1) return "< 1 min";
-  if (min < 60) return `${Math.round(min)} min`;
-  if (min < 1440) return `${(min / 60).toFixed(min < 600 ? 1 : 0)} h`;
-  return `${(min / 1440).toFixed(1)} d`;
+  if (min < 1) return t(ds.lessThanMin);
+  if (min < 60) return t(ds.minutes, { n: Math.round(min) });
+  if (min < 1440) return t(ds.hours, { n: (min / 60).toFixed(min < 600 ? 1 : 0) });
+  return t(ds.daysShort, { n: (min / 1440).toFixed(1) });
 }
-const shortDate = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString([], { day: "numeric", month: "short" });
-const longDate = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+const shortDate = (lang: Lang, iso: string) => formatDate(lang, new Date(`${iso}T00:00:00`), { day: "numeric", month: "short" });
+const longDate = (lang: Lang, iso: string) => formatDate(lang, new Date(`${iso}T00:00:00`), { weekday: "short", day: "numeric", month: "short" });
 
 function useWidth<T extends HTMLElement>() {
   const ref = useRef<T>(null);
@@ -53,6 +60,7 @@ export default function Dashboard() {
   const [owner, setOwner] = useState("");
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
+  const t = useT();
   useBlockFileDrop();
 
   /** Number of the latest request: only its answer is shown (an older one may arrive later). */
@@ -68,6 +76,8 @@ export default function Dashboard() {
         if (owner) q.set("owner", owner);
         const r = await fetch(`/api/stats?${q}`);
         if (r.status === 401) return void (window.location.href = "/login");
+        // The member's plan ended while the page was open: the page shows the plans instead.
+        if (r.status === 402) return void window.location.reload();
         if (!r.ok) return;
         const s = (await r.json()) as Stats;
         if (id === reqRef.current) {
@@ -154,6 +164,7 @@ export default function Dashboard() {
         try {
           const r = await fetch(`/api/updates${qs ? `?${qs}` : ""}`, { cache: "no-store", signal: c.abort.signal });
           if (r.status === 401) return void (window.location.href = "/login");
+          if (r.status === 402) return void window.location.reload();
           if (!r.ok) throw new Error(`Updates failed (${r.status})`);
           const u = (await r.json()) as { cursor: number; reset?: boolean; events?: unknown[] };
           const changed = cursor !== null && (u.reset || (u.events?.length ?? 0) > 0);
@@ -222,22 +233,22 @@ export default function Dashboard() {
     <div className="min-h-dvh">
       <header className="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
-          <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper sm:hidden" aria-label="Back to inbox"><Icon d={paths.back} /></Link>
-          <h1 className="mr-auto text-lg font-bold tracking-tight">Dashboard</h1>
+          <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper sm:hidden" aria-label={t(ds.backToInbox)}><Icon d={paths.back} /></Link>
+          <h1 className="mr-auto text-lg font-bold tracking-tight">{t(ds.title)}</h1>
 
           {/* One filter row scopes everything below. */}
-          <Segmented label="Period" value={days} onChange={(v) => setDays(v as Period)} options={[[7, "7 days"], [30, "30 days"], [90, "90 days"]]} />
-          <Segmented label="Platform" value={platform} onChange={(v) => setPlatform(v as PlatformFilter)} options={[["all", "All"], ["messenger", "Messenger"], ["telegram", "Telegram"]]} />
+          <Segmented label={t(ds.period)} value={days} onChange={(v) => setDays(v as Period)} options={([7, 30, 90] as const).map((n): [Period, string] => [n, t(ds.nDays, { count: n })])} />
+          <Segmented label={t(ds.platform)} value={platform} onChange={(v) => setPlatform(v as PlatformFilter)} options={[["all", t(ds.all)], ["messenger", "Messenger"], ["telegram", "Telegram"]]} />
           {/* The server lists the people only for admins, and only when chats belong to more than one. */}
           {stats?.owners && (
             <div className="max-w-full overflow-x-auto [scrollbar-width:none]">
-              <Segmented label="Member" value={owner} onChange={setOwner} options={[["", "Everyone"], ...stats.owners.map((o): [string, string] => [o.id, o.name])]} />
+              <Segmented label={t(ds.member)} value={owner} onChange={setOwner} options={[["", t(ds.everyone)], ...stats.owners.map((o): [string, string] => [o.id, o.name])]} />
             </div>
           )}
           {stats?.hasSamples && (
             <label className="flex items-center gap-1.5 text-xs text-muted">
               <input type="checkbox" checked={samples} onChange={(e) => setSamples(e.target.checked)} className="accent-ink" />
-              Include sample chats
+              {t(ds.includeSamples)}
             </label>
           )}
         </div>
@@ -245,18 +256,18 @@ export default function Dashboard() {
 
       <main className={`mx-auto max-w-6xl space-y-5 px-4 pt-6 pb-[calc(env(safe-area-inset-bottom,0px)+1.5rem)] transition-opacity ${loading && stats ? "opacity-60" : ""}`}>
         {!stats ? (
-          <p className="text-sm text-muted">Loading…</p>
+          <p className="text-sm text-muted">{t(common.loading)}</p>
         ) : (
           <>
             <Kpis stats={stats} />
-            <Card title="Messages per day" subtitle={`Received and sent, last ${stats.range.days} days`}>
+            <Card title={t(ds.messagesPerDay)} subtitle={t(ds.messagesPerDaySub, { days: stats.range.days })}>
               <DailyChart stats={stats} series={series} />
             </Card>
             <div className="grid gap-5 lg:grid-cols-5">
-              <Card className="lg:col-span-3" title="Busiest times" subtitle="All messages by weekday and hour (your time zone)">
+              <Card className="lg:col-span-3" title={t(ds.busiestTimes)} subtitle={t(ds.busiestTimesSub)}>
                 <Heatmap heat={stats.heat} />
               </Card>
-              <Card className="lg:col-span-2" title="Most active chats" subtitle={`By messages in the last ${stats.range.days} days`}>
+              <Card className="lg:col-span-2" title={t(ds.mostActiveChats)} subtitle={t(ds.mostActiveChatsSub, { days: stats.range.days })}>
                 <TopChats top={stats.top} />
               </Card>
             </div>
@@ -300,20 +311,23 @@ function Card({ title, subtitle, className = "", action, children }: { title: st
 /* ---------------- KPI tiles ---------------- */
 
 function Kpis({ stats }: { stats: Stats }) {
+  const tr = useT();
+  const { lang } = useLang();
+  const nf = (n: number) => formatNumber(lang, n);
   const { totals: t, previous: p, range } = stats;
-  const vs = `vs previous ${range.days} days`;
-  const tiles: { label: string; value: string; delta?: string; hint: string }[] = [
-    { label: "Received", value: nf.format(t.received), delta: change(t.received, p.received), hint: vs },
-    { label: "Sent", value: nf.format(t.sent), delta: change(t.sent, p.sent), hint: t.failed ? `${t.failed} failed to send` : vs },
-    { label: "Active chats", value: nf.format(t.activeChats), delta: change(t.activeChats, p.activeChats), hint: vs },
-    { label: "Median reply time", value: duration(t.medianReplyMin), delta: t.medianReplyMin !== null && p.medianReplyMin !== null ? `was ${duration(p.medianReplyMin)}` : undefined, hint: "From a customer's message to your reply" },
-    { label: "Reply rate", value: t.replyRate === null ? "–" : pct(t.replyRate), delta: t.replyRate !== null && p.replyRate !== null ? `was ${pct(p.replyRate)}` : undefined, hint: "Chats with a new message that got an answer" },
-    { label: "Unread now", value: nf.format(stats.unreadNow), hint: "Across the chats in this view" },
+  const vs = tr(ds.vsPrevious, { days: range.days });
+  const tiles: { key: string; label: string; value: string; delta?: string; hint: string }[] = [
+    { key: "received", label: tr(ds.received), value: nf(t.received), delta: change(tr, t.received, p.received), hint: vs },
+    { key: "sent", label: tr(ds.sent), value: nf(t.sent), delta: change(tr, t.sent, p.sent), hint: t.failed ? tr(ds.failedToSend, { count: nf(t.failed) }) : vs },
+    { key: "active", label: tr(ds.activeChats), value: nf(t.activeChats), delta: change(tr, t.activeChats, p.activeChats), hint: vs },
+    { key: "reply-time", label: tr(ds.medianReplyTime), value: duration(tr, t.medianReplyMin), delta: t.medianReplyMin !== null && p.medianReplyMin !== null ? tr(ds.was, { value: duration(tr, p.medianReplyMin) }) : undefined, hint: tr(ds.replyTimeHint) },
+    { key: "reply-rate", label: tr(ds.replyRate), value: t.replyRate === null ? "–" : pct(t.replyRate), delta: t.replyRate !== null && p.replyRate !== null ? tr(ds.was, { value: pct(p.replyRate) }) : undefined, hint: tr(ds.replyRateHint) },
+    { key: "unread", label: tr(ds.unreadNow), value: nf(stats.unreadNow), hint: tr(ds.unreadHint) },
   ];
   return (
     <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
       {tiles.map((k) => (
-        <div key={k.label} className="rounded-2xl border border-line bg-white p-4 shadow-sm">
+        <div key={k.key} className="rounded-2xl border border-line bg-white p-4 shadow-sm">
           <div className="text-xs font-medium text-muted">{k.label}</div>
           <div className="mt-1 text-[28px] leading-tight font-semibold tracking-tight">{k.value}</div>
           {k.delta && <div className="mt-0.5 text-xs font-medium text-ink/80">{k.delta}</div>}
@@ -324,10 +338,10 @@ function Kpis({ stats }: { stats: Stats }) {
   );
 }
 
-function change(now: number, before: number) {
-  if (!before) return now ? "new this period" : undefined;
+function change(t: T, now: number, before: number) {
+  if (!before) return now ? t(ds.newThisPeriod) : undefined;
   const d = (now - before) / before;
-  if (Math.abs(d) < 0.005) return "no change";
+  if (Math.abs(d) < 0.005) return t(ds.noChange);
   return `${d > 0 ? "▲" : "▼"} ${Math.abs(Math.round(d * 100))}%`;
 }
 
@@ -350,6 +364,9 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
   const [ref, width] = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const [table, setTable] = useState(false);
+  const t = useT();
+  const { lang } = useLang();
+  const nf = (n: number) => formatNumber(lang, n);
 
   const rows = useMemo(
     () => stats.daily.map((d) => ({ ...d, values: series.map((s) => d[s.key].in + d[s.key].out), total: series.reduce((n, s) => n + d[s.key].in + d[s.key].out, 0) })),
@@ -371,12 +388,12 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
     <div>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         {series.length > 1 ? (
-          <ul className="flex flex-wrap gap-4 text-xs" aria-label="Legend">
+          <ul className="flex flex-wrap gap-4 text-xs" aria-label={t(ds.legend)}>
             {series.map((s, i) => (
               <li key={s.key} className="flex items-center gap-1.5">
                 <span className="size-2.5 rounded-sm" style={{ background: s.color }} />
                 <span className="font-medium">{platformName(s.key)}</span>
-                <span className="text-muted tabular-nums">{nf.format(seriesTotals[i])}</span>
+                <span className="text-muted tabular-nums">{nf(seriesTotals[i])}</span>
               </li>
             ))}
           </ul>
@@ -384,7 +401,7 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
           <span />
         )}
         <button onClick={() => setTable((t) => !t)} className="rounded-lg border border-line px-2.5 py-1 text-xs font-medium text-muted hover:bg-paper hover:text-ink">
-          {table ? "Show chart" : "Show as table"}
+          {table ? t(ds.showChart) : t(ds.showAsTable)}
         </button>
       </div>
 
@@ -393,17 +410,17 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
           <table className="w-full text-sm tabular-nums">
             <thead className="sticky top-0 bg-paper text-left text-xs text-muted">
               <tr>
-                <th className="px-3 py-2 font-medium">Date</th>
+                <th className="px-3 py-2 font-medium">{t(ds.date)}</th>
                 {series.map((s) => (
-                  <th key={s.key} colSpan={2} className="px-3 py-2 font-medium">{platformName(s.key)} in / out</th>
+                  <th key={s.key} colSpan={2} className="px-3 py-2 font-medium">{t(ds.inOutHeader, { platform: platformName(s.key) })}</th>
                 ))}
-                <th className="px-3 py-2 text-right font-medium">Total</th>
+                <th className="px-3 py-2 text-right font-medium">{t(ds.total)}</th>
               </tr>
             </thead>
             <tbody>
               {[...rows].reverse().map((r) => (
                 <tr key={r.date} className="border-t border-line">
-                  <td className="px-3 py-1.5">{longDate(r.date)}</td>
+                  <td className="px-3 py-1.5">{longDate(lang, r.date)}</td>
                   {series.map((s) => (
                     <td key={s.key} colSpan={2} className="px-3 py-1.5">{r[s.key].in} / {r[s.key].out}</td>
                   ))}
@@ -416,11 +433,11 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
       ) : (
         <div ref={ref} className="relative" style={{ height: H + AXIS }} onMouseLeave={() => setHover(null)}>
           {width > 0 && (
-            <svg width={width} height={H + AXIS} role="img" aria-label={`Messages per day. ${series.map((s, i) => `${platformName(s.key)} ${seriesTotals[i]}`).join(", ")}.`}>
+            <svg width={width} height={H + AXIS} role="img" aria-label={t(ds.chartAria, { list: series.map((s, i) => `${platformName(s.key)} ${seriesTotals[i]}`).join(", ") })}>
               {ticks.map((t) => (
                 <g key={t}>
                   <line x1={LEFT} x2={width - RIGHT} y1={y(t) + 0.5} y2={y(t) + 0.5} stroke={GRID} />
-                  <text x={LEFT - 8} y={y(t)} dy="0.32em" textAnchor="end" className="fill-muted text-[10px] tabular-nums">{nf.format(t)}</text>
+                  <text x={LEFT - 8} y={y(t)} dy="0.32em" textAnchor="end" className="fill-muted text-[10px] tabular-nums">{nf(t)}</text>
                 </g>
               ))}
               {rows.map((r, i) => {
@@ -444,12 +461,12 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
                       );
                     })}
                     {i % labelEvery === (rows.length - 1) % labelEvery && (
-                      <text x={LEFT + i * band + band / 2} y={H + 16} textAnchor={i === rows.length - 1 ? "end" : "middle"} dx={i === rows.length - 1 ? band / 2 : 0} className="fill-muted text-[10px]">{shortDate(r.date)}</text>
+                      <text x={LEFT + i * band + band / 2} y={H + 16} textAnchor={i === rows.length - 1 ? "end" : "middle"} dx={i === rows.length - 1 ? band / 2 : 0} className="fill-muted text-[10px]">{shortDate(lang, r.date)}</text>
                     )}
                     {/* Hit area: the whole column, keyboard-focusable */}
                     <rect
                       x={LEFT + i * band} y={TOP} width={band} height={H - TOP} fill="transparent" tabIndex={0}
-                      aria-label={`${longDate(r.date)}: ${r.total} messages`}
+                      aria-label={t(ds.dayAria, { date: longDate(lang, r.date), count: r.total })}
                       onMouseEnter={() => setHover(i)} onFocus={() => setHover(i)} onBlur={() => setHover(null)}
                       className="outline-none"
                     />
@@ -459,22 +476,22 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
               <line x1={LEFT} x2={width - RIGHT} y1={H + 0.5} y2={H + 0.5} stroke="#d5d9de" />
             </svg>
           )}
-          {empty && <p className="pointer-events-none absolute inset-0 grid place-items-center text-sm text-muted">No messages in this period.</p>}
+          {empty && <p className="pointer-events-none absolute inset-0 grid place-items-center text-sm text-muted">{t(ds.noMessages)}</p>}
           {hover !== null && rows[hover] && (
             <div
               className="pointer-events-none absolute top-2 z-10 w-48 rounded-xl border border-line bg-white p-3 text-xs shadow-lg"
               style={{ left: Math.min(Math.max(0, LEFT + hover * band + band / 2 - 96), Math.max(0, width - 192)) }}
             >
-              <div className="mb-1.5 font-semibold">{longDate(rows[hover].date)}</div>
+              <div className="mb-1.5 font-semibold">{longDate(lang, rows[hover].date)}</div>
               {series.map((s) => (
                 <div key={s.key} className="flex items-center gap-1.5 py-0.5">
                   <span className="size-2 rounded-sm" style={{ background: s.color }} />
                   <span className="flex-1">{platformName(s.key)}</span>
-                  <span className="text-muted tabular-nums">{rows[hover][s.key].in} in · {rows[hover][s.key].out} out</span>
+                  <span className="text-muted tabular-nums">{t(ds.inOutTooltip, { in: rows[hover][s.key].in, out: rows[hover][s.key].out })}</span>
                 </div>
               ))}
               <div className="mt-1.5 flex justify-between border-t border-line pt-1.5 font-medium">
-                <span>Total</span>
+                <span>{t(ds.total)}</span>
                 <span className="tabular-nums">{rows[hover].total}</span>
               </div>
             </div>
@@ -489,6 +506,7 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
 
 function Heatmap({ heat }: { heat: number[][] }) {
   const [hover, setHover] = useState<{ d: number; h: number } | null>(null);
+  const t = useT();
   const max = Math.max(0, ...heat.flat());
   const color = (v: number) => (v === 0 ? EMPTY_CELL : RAMP[Math.min(RAMP.length - 1, Math.floor((v / max) * RAMP.length - 1e-9))]);
   const busiest = heat
@@ -504,12 +522,12 @@ function Heatmap({ heat }: { heat: number[][] }) {
         <div className="grid min-w-[520px] gap-[2px]" style={{ gridTemplateColumns: "32px repeat(24, minmax(0, 1fr))" }}>
           {heat.map((row, d) => (
             <div key={d} className="contents">
-              <div className="pr-1 text-right text-[10px] leading-[18px] text-muted">{DAYS[d]}</div>
+              <div className="pr-1 text-right text-[10px] leading-[18px] text-muted">{t(DAYS_SHORT[d])}</div>
               {row.map((v, h) => (
                 <div
                   key={h}
                   tabIndex={0}
-                  aria-label={`${DAYS[d]} ${hourLabel(h)}: ${v} messages`}
+                  aria-label={`${t(DAYS[d])} ${hourLabel(h)}: ${t(ds.nMessages, { count: v })}`}
                   onMouseEnter={() => setHover({ d, h })}
                   onFocus={() => setHover({ d, h })}
                   className={`h-[18px] rounded-[3px] outline-none ${hover && (hover.d !== d || hover.h !== h) ? "opacity-80" : ""} focus:ring-2 focus:ring-ink`}
@@ -525,25 +543,25 @@ function Heatmap({ heat }: { heat: number[][] }) {
         </div>
         {hover && (
           <div className="pointer-events-none absolute top-0 right-0 rounded-lg border border-line bg-white px-2.5 py-1.5 text-xs shadow-md">
-            <b>{DAYS[hover.d]} {hourLabel(hover.h)}–{hourLabel((hover.h + 1) % 24)}</b> · {heat[hover.d][hover.h]} messages
+            <b>{t(DAYS[hover.d])} {hourLabel(hover.h)}–{hourLabel((hover.h + 1) % 24)}</b> · {t(ds.nMessages, { count: heat[hover.d][hover.h] })}
           </div>
         )}
       </div>
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-muted">
-        <div className="flex items-center gap-1.5" aria-label="Colour scale">
-          Fewer
+        <div className="flex items-center gap-1.5" aria-label={t(ds.colourScale)}>
+          {t(ds.fewer)}
           <span className="size-3 rounded-[3px]" style={{ background: EMPTY_CELL }} />
           {RAMP.map((c) => <span key={c} className="size-3 rounded-[3px]" style={{ background: c }} />)}
-          More
+          {t(ds.more)}
         </div>
         {busiest.length > 0 && (
           <p>
-            Busiest:{" "}
+            {t(ds.busiest)}{" "}
             {busiest.map((b, i) => (
               <span key={i} className="text-ink">
                 {i > 0 && ", "}
-                {DAYS[b.d]} {hourLabel(b.h)} ({b.v})
+                {t(DAYS[b.d])} {hourLabel(b.h)} ({b.v})
               </span>
             ))}
           </p>
@@ -556,32 +574,33 @@ function Heatmap({ heat }: { heat: number[][] }) {
 /* ---------------- Top chats ---------------- */
 
 function TopChats({ top }: { top: Stats["top"] }) {
-  if (!top.length) return <p className="py-8 text-center text-sm text-muted">No messages in this period.</p>;
-  const max = Math.max(...top.map((t) => t.received + t.sent));
+  const t = useT();
+  if (!top.length) return <p className="py-8 text-center text-sm text-muted">{t(ds.noMessages)}</p>;
+  const max = Math.max(...top.map((c) => c.received + c.sent));
   return (
     <table className="w-full text-sm">
       <thead className="text-left text-xs text-muted">
         <tr>
-          <th className="pb-2 font-medium">Chat</th>
-          <th className="pb-2 text-right font-medium">In</th>
-          <th className="pb-2 text-right font-medium">Out</th>
+          <th className="pb-2 font-medium">{t(ds.chat)}</th>
+          <th className="pb-2 text-right font-medium">{t(ds.inCol)}</th>
+          <th className="pb-2 text-right font-medium">{t(ds.outCol)}</th>
         </tr>
       </thead>
       <tbody>
-        {top.map((t) => (
-          <tr key={t.id} className="border-t border-line">
+        {top.map((c) => (
+          <tr key={c.id} className="border-t border-line">
             <td className="py-2 pr-2">
-              <Link href={`/?chat=${encodeURIComponent(t.id)}`} className="group flex min-w-0 items-center gap-2">
-                <PlatformIcon platform={t.platform} className={`size-4 shrink-0 ${t.platform === "telegram" ? "text-telegram" : "text-messenger"}`} />
-                <span className="truncate font-medium group-hover:underline">{t.title}</span>
-                {t.sample && <span className="shrink-0 text-[10px] text-muted">sample</span>}
+              <Link href={`/?chat=${encodeURIComponent(c.id)}`} className="group flex min-w-0 items-center gap-2">
+                <PlatformIcon platform={c.platform} className={`size-4 shrink-0 ${c.platform === "telegram" ? "text-telegram" : "text-messenger"}`} />
+                <span className="truncate font-medium group-hover:underline">{c.title}</span>
+                {c.sample && <span className="shrink-0 text-[10px] text-muted">{t(ds.sample)}</span>}
               </Link>
               <div className="mt-1 h-1 rounded-full bg-paper">
-                <div className="h-1 rounded-full bg-ink/70" style={{ width: `${((t.received + t.sent) / max) * 100}%` }} />
+                <div className="h-1 rounded-full bg-ink/70" style={{ width: `${((c.received + c.sent) / max) * 100}%` }} />
               </div>
             </td>
-            <td className="py-2 text-right tabular-nums">{t.received}</td>
-            <td className="py-2 text-right tabular-nums">{t.sent}</td>
+            <td className="py-2 text-right tabular-nums">{c.received}</td>
+            <td className="py-2 text-right tabular-nums">{c.sent}</td>
           </tr>
         ))}
       </tbody>

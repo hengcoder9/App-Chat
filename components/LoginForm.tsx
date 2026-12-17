@@ -2,8 +2,13 @@
 
 import { useState } from "react";
 import { Logo } from "./Logo";
+import { useT } from "./LanguageProvider";
+import { LanguageSwitch } from "./LanguageSwitch";
+import { auth } from "@/lib/i18n/auth";
+import { common } from "@/lib/i18n/common";
 
 export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"; needsCode: boolean }) {
+  const t = useT();
   const setup = mode === "setup";
   const [form, setForm] = useState({ name: "", email: "", password: "", confirm: "", setupCode: "" });
   const [error, setError] = useState<string | null>(null);
@@ -14,19 +19,25 @@ export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    if (setup && form.password !== form.confirm) return setError("Passwords don't match.");
+    if (setup && form.password !== form.confirm) return setError(t(auth.passwordsDontMatch));
     setBusy(true);
-    const r = await fetch(setup ? "/api/auth/setup" : "/api/auth/login", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(form),
-    });
+    let r: Response;
+    try {
+      r = await fetch(setup ? "/api/auth/setup" : "/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(form),
+      });
+    } catch {
+      setBusy(false);
+      return setError(t(common.cantReachServer));
+    }
     if (r.ok) {
       window.location.href = "/";
       return;
     }
     setBusy(false);
-    setError(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "Something went wrong.");
+    setError(((await r.json().catch(() => ({}))) as { error?: string }).error ?? t(common.somethingWentWrong));
   }
 
   const input = "w-full rounded-xl border border-line bg-white px-3.5 py-2.5 text-[15px] outline-none transition focus:border-messenger focus:ring-4 focus:ring-messenger/10";
@@ -36,31 +47,31 @@ export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center text-center">
           <Logo className="size-16 drop-shadow-lg" />
-          <h1 className="mt-4 text-2xl font-bold tracking-tight">{setup ? "Create your account" : "Sign in to Chating"}</h1>
+          <h1 className="mt-4 text-2xl font-bold tracking-tight">{t(setup ? auth.setupTitle : auth.signInTitle)}</h1>
           <p className="mt-1 text-sm text-muted">
-            {setup ? "This is the first run. The account you create here owns this inbox." : "Your Messenger and Telegram chats in one place."}
+            {t(setup ? auth.setupSubtitle : auth.signInSubtitle)}
           </p>
         </div>
 
         <form onSubmit={submit} className="space-y-3 rounded-2xl border border-line bg-white p-5 shadow-sm">
           {setup && (
-            <Field label="Name">
-              <input className={input} value={form.name} onChange={set("name")} autoComplete="name" placeholder="Your name" />
+            <Field label={t(auth.name)}>
+              <input className={input} value={form.name} onChange={set("name")} autoComplete="name" placeholder={t(auth.namePlaceholder)} />
             </Field>
           )}
-          <Field label="Email">
-            <input className={input} type="email" required value={form.email} onChange={set("email")} autoComplete="email" autoFocus placeholder="you@example.com" />
+          <Field label={t(auth.email)}>
+            <input className={input} type="email" required value={form.email} onChange={set("email")} autoComplete="email" autoFocus placeholder={t(auth.emailPlaceholder)} />
           </Field>
-          <Field label="Password">
+          <Field label={t(auth.password)}>
             <input className={input} type="password" required value={form.password} onChange={set("password")} autoComplete={setup ? "new-password" : "current-password"} minLength={setup ? 8 : undefined} />
           </Field>
           {setup && (
-            <Field label="Confirm password">
+            <Field label={t(auth.confirmPassword)}>
               <input className={input} type="password" required value={form.confirm} onChange={set("confirm")} autoComplete="new-password" />
             </Field>
           )}
           {setup && needsCode && (
-            <Field label="Setup code" hint="The SETUP_CODE value from the server's .env.local">
+            <Field label={t(auth.setupCode)} hint={t(auth.setupCodeHint)}>
               <input className={input} required value={form.setupCode} onChange={set("setupCode")} autoComplete="off" />
             </Field>
           )}
@@ -68,9 +79,13 @@ export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"
           {error && <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>}
 
           <button disabled={busy} className="w-full rounded-xl bg-ink py-2.5 text-[15px] font-semibold text-white transition hover:bg-ink/90 disabled:opacity-60">
-            {busy ? "Please wait…" : setup ? "Create account" : "Sign in"}
+            {t(busy ? common.pleaseWait : setup ? auth.createAccount : auth.signIn)}
           </button>
         </form>
+
+        <div className="mt-5 flex justify-center">
+          <LanguageSwitch />
+        </div>
       </div>
     </main>
   );

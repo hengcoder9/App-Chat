@@ -1,10 +1,11 @@
-import { requireAdmin, requireUser } from "@/lib/auth";
+import { requireAdmin } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { clearDemo, demoEnabled, simulateIncoming } from "@/lib/demo";
 import type { Platform } from "@/lib/types";
 
 /** POST {platform}: fake an incoming message in a sample chat. DELETE: remove sample chats. */
 export async function POST(req: Request) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   if (!demoEnabled()) return Response.json({ error: "Demo mode is off" }, { status: 403 });
   const { platform } = (await req.json().catch(() => ({}))) as { platform?: Platform };

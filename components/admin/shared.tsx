@@ -1,28 +1,39 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AppStatus } from "@/lib/types";
+import type { Access, AppStatus } from "@/lib/types";
 import { Icon, paths } from "../icons";
+import { useLang, useT } from "../LanguageProvider";
+import { common } from "@/lib/i18n/common";
+import { admin } from "@/lib/i18n/admin";
+import { formatDate, formatNumber, isLang, tr, type Entry, type Lang, type Vars } from "@/lib/i18n";
+
+/** The page language outside React (fetch helpers): <html lang>, which the LanguageProvider keeps up to date. */
+function pageLang(): Lang {
+  const l = typeof document === "undefined" ? undefined : document.documentElement.lang;
+  return isLang(l) ? l : "en";
+}
+const tp = (e: Entry, vars?: Vars) => tr(pageLang(), e, vars);
 
 /* ---------------- Requests ---------------- */
 
-/** Reads a JSON answer for the admin page. Throws a plain-English message when the answer isn't usable. */
+/** Reads a JSON answer for the admin page. Throws a plain message (in the page language) when the answer isn't usable. */
 async function getAnswer(url: string): Promise<unknown> {
   let r: Response;
   try {
     r = await fetch(url, { cache: "no-store" });
   } catch {
-    throw new Error("Couldn't reach the server. Check your connection.");
+    throw new Error(tp(admin.errCantReach));
   }
   if (r.status === 401) {
     window.location.href = "/login";
-    throw new Error("Your session has ended. Sign in again.");
+    throw new Error(tp(admin.errSessionEnded));
   }
   const j = (await r.json().catch(() => null)) as unknown;
   if (r.ok && j !== null && typeof j === "object" && !(j as { error?: unknown }).error) return j;
-  if (r.status === 403) throw new Error("Only admins can see this.");
-  if (r.status === 504) throw new Error("The server took too long to answer. Try again.");
-  throw new Error((j as { error?: string } | null)?.error ?? `Couldn't load this (${r.status}).`);
+  if (r.status === 403) throw new Error(tp(admin.errAdminsOnly));
+  if (r.status === 504) throw new Error(tp(admin.errTooSlow));
+  throw new Error((j as { error?: string } | null)?.error ?? tp(admin.errCouldntLoadStatus, { status: r.status }));
 }
 
 /**
@@ -32,13 +43,13 @@ async function getAnswer(url: string): Promise<unknown> {
 export async function getList<T>(url: string): Promise<T[]> {
   const j = await getAnswer(url);
   if (Array.isArray(j)) return j as T[];
-  throw new Error("Couldn't load this list.");
+  throw new Error(tp(admin.errCouldntLoadList));
 }
 
 /** GETs a JSON object for the admin page (same errors as getList). */
 export async function getObject<T>(url: string): Promise<T> {
   const j = await getAnswer(url);
-  if (Array.isArray(j)) throw new Error("Couldn't load this.");
+  if (Array.isArray(j)) throw new Error(tp(admin.errCouldntLoadThis));
   return j as T;
 }
 
@@ -48,9 +59,9 @@ export async function callJson(url: string, init: RequestInit): Promise<{ ok: bo
     const r = await fetch(url, init);
     if (r.status === 401) window.location.href = "/login";
     const j = (await r.json().catch(() => null)) as (Record<string, unknown> & { error?: string }) | null;
-    return { ok: r.ok && j !== null, status: r.status, j: j ?? { error: r.status === 504 ? "The server took too long to answer. Try again." : `Failed (${r.status}).` } };
+    return { ok: r.ok && j !== null, status: r.status, j: j ?? { error: r.status === 504 ? tp(admin.errTooSlow) : tp(admin.errFailedStatus, { status: r.status }) } };
   } catch {
-    return { ok: false, status: 0, j: { error: "Couldn't reach the server. Check your connection." } };
+    return { ok: false, status: 0, j: { error: tp(admin.errCantReach) } };
   }
 }
 
@@ -114,6 +125,8 @@ export interface AdminUser {
   /** How many Telegram accounts and Facebook Pages they connected (they own those chats). */
   telegramAccounts?: number;
   pages?: number;
+  /** Their plan (members pay; admins always have full access). */
+  access?: Access;
 }
 
 export interface DataInfo {
@@ -123,8 +136,15 @@ export interface DataInfo {
   statsSince: number | null;
 }
 
-/** GET /api/status: AppStatus plus two extra fields that route adds. */
-export type StatusInfo = AppStatus & { uploads?: "blob" | "form"; setupError?: string };
+/** Whether member payments (AnajakPay) are set up: env vars still missing, and the webhook URL to paste there. */
+export interface BillingSetup {
+  configured: boolean;
+  missing: string[];
+  webhookUrl: string;
+}
+
+/** GET /api/status: AppStatus plus the extra fields that route adds (billing: admins only). */
+export type StatusInfo = AppStatus & { uploads?: "blob" | "form"; setupError?: string; billing?: BillingSetup };
 
 export interface Summary {
   status: Resource<StatusInfo>;
@@ -134,7 +154,7 @@ export interface Summary {
 
 /* ---------------- Sections and the URL ---------------- */
 
-export const SECTIONS = ["overview", "connections", "users", "data"] as const;
+export const SECTIONS = ["overview", "connections", "users", "billing", "data"] as const;
 export type Section = (typeof SECTIONS)[number];
 
 export const sectionOf = (v: string | null | undefined): Section => (SECTIONS as readonly string[]).includes(v ?? "") ? (v as Section) : "overview";
@@ -188,19 +208,20 @@ export const card = "rounded-2xl border border-line bg-white shadow-sm";
 /** green: working · amber: needs attention · red: not working · gray: not set up. */
 export type Tone = "ok" | "warn" | "bad" | "off";
 
-export const TONE: Record<Tone, { dot: string; pill: string; label: string }> = {
-  ok: { dot: "bg-emerald-500", pill: "bg-emerald-50 text-emerald-700 ring-emerald-600/15", label: "Working" },
-  warn: { dot: "bg-amber-500", pill: "bg-amber-50 text-amber-800 ring-amber-600/20", label: "Needs attention" },
-  bad: { dot: "bg-rose-500", pill: "bg-rose-50 text-rose-700 ring-rose-600/15", label: "Not working" },
-  off: { dot: "bg-gray-300", pill: "bg-gray-50 text-gray-600 ring-gray-400/25", label: "Not set up" },
+export const TONE: Record<Tone, { dot: string; pill: string; label: Entry }> = {
+  ok: { dot: "bg-emerald-500", pill: "bg-emerald-50 text-emerald-700 ring-emerald-600/15", label: admin.toneOk },
+  warn: { dot: "bg-amber-500", pill: "bg-amber-50 text-amber-800 ring-amber-600/20", label: admin.toneWarn },
+  bad: { dot: "bg-rose-500", pill: "bg-rose-50 text-rose-700 ring-rose-600/15", label: admin.toneBad },
+  off: { dot: "bg-gray-300", pill: "bg-gray-50 text-gray-600 ring-gray-400/25", label: admin.toneOff },
 };
 
 /** A coloured dot that always comes with words (color is never the only signal). */
 export function StatusPill({ tone, label, className = "" }: { tone: Tone; label?: string; className?: string }) {
+  const t = useT();
   return (
     <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 ring-inset ${TONE[tone].pill} ${className}`}>
       <span className={`size-1.5 rounded-full ${TONE[tone].dot}`} aria-hidden />
-      {label ?? TONE[tone].label}
+      {label ?? t(TONE[tone].label)}
     </span>
   );
 }
@@ -210,12 +231,13 @@ export function Dot({ tone, className = "" }: { tone: Tone; className?: string }
 }
 
 export function Notice({ ok, children, onClose }: { ok: boolean; children: React.ReactNode; onClose?: () => void }) {
+  const t = useT();
   return (
     <div role={ok ? "status" : "alert"} className={`flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-sm ${ok ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-700"}`}>
       <Icon d={ok ? paths.check : paths.alert} className="mt-0.5 size-4 shrink-0" />
       <span className="min-w-0 flex-1">{children}</span>
       {onClose && (
-        <button type="button" onClick={onClose} aria-label="Dismiss" className={`-my-3 -mr-2.5 grid size-11 shrink-0 place-items-center rounded-lg opacity-70 hover:opacity-100 ${ring}`}>
+        <button type="button" onClick={onClose} aria-label={t(admin.dismiss)} className={`-my-3 -mr-2.5 grid size-11 shrink-0 place-items-center rounded-lg opacity-70 hover:opacity-100 ${ring}`}>
           <Icon d={paths.close} className="size-4" />
         </button>
       )}
@@ -230,9 +252,10 @@ export function Skeleton({ className = "" }: { className?: string }) {
 
 /** "Loading…", or why it couldn't load with a way to try again. */
 export function LoadState({ error, onRetry, rows = 3 }: { error: string | null; onRetry: () => void; rows?: number }) {
+  const t = useT();
   if (!error)
     return (
-      <div className={`${card} space-y-3 p-5`} role="status" aria-label="Loading">
+      <div className={`${card} space-y-3 p-5`} role="status" aria-label={t(admin.loadingLabel)}>
         {Array.from({ length: rows }, (_, i) => (
           <Skeleton key={i} className={`h-4 ${i % 2 ? "w-2/3" : "w-full"}`} />
         ))}
@@ -242,11 +265,12 @@ export function LoadState({ error, onRetry, rows = 3 }: { error: string | null; 
 }
 
 export function ErrorLine({ error, onRetry }: { error: string; onRetry: () => void }) {
+  const t = useT();
   return (
     <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700">
       <Icon d={paths.alert} className="size-4 shrink-0" />
       <span className="min-w-0 flex-1">{error}</span>
-      <button type="button" onClick={onRetry} className={`-mx-2 inline-flex min-h-11 items-center rounded-lg px-2 font-semibold underline underline-offset-2 sm:min-h-0 ${ring}`}>Try again</button>
+      <button type="button" onClick={onRetry} className={`-mx-2 inline-flex min-h-11 items-center rounded-lg px-2 font-semibold underline underline-offset-2 sm:min-h-0 ${ring}`}>{t(common.tryAgain)}</button>
     </div>
   );
 }
@@ -269,17 +293,24 @@ export function SectionHeader({ title, desc, actions }: { title: string; desc?: 
 
 export const mb = (bytes: number) => (bytes < 1e6 ? `${Math.max(0, Math.round(bytes / 1e3))} KB` : bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB` : `${(bytes / 1e9).toFixed(2)} GB`);
 
-export const num = (n: number) => n.toLocaleString("en-US");
+/** A count with grouping, in the page language (Western digits). */
+export const num = (n: number, lang: Lang) => formatNumber(lang, n, undefined, "en-US");
 
-/** "just now", "5 min ago", "3 h ago", "2 days ago", or the date. */
-export function ago(ts: number): string {
+/** num() for the current language. */
+export function useNum() {
+  const { lang } = useLang();
+  return (n: number) => num(n, lang);
+}
+
+/** "just now", "5 min ago", "3 h ago", "2 days ago", or the date, in `lang`. */
+export function ago(ts: number, lang: Lang): string {
   const s = Math.round((Date.now() - ts) / 1000);
-  if (s < 45) return "just now";
+  if (s < 45) return tr(lang, admin.justNow);
   const m = Math.round(s / 60);
-  if (m < 60) return `${m} min ago`;
+  if (m < 60) return tr(lang, admin.minAgo, { count: m });
   const h = Math.round(m / 60);
-  if (h < 24) return `${h} h ago`;
+  if (h < 24) return tr(lang, admin.hoursAgo, { count: h });
   const d = Math.round(h / 24);
-  if (d < 14) return `${d} day${d === 1 ? "" : "s"} ago`;
-  return new Date(ts).toLocaleDateString();
+  if (d < 14) return tr(lang, d === 1 ? admin.dayAgo : admin.daysAgo, { count: d });
+  return formatDate(lang, ts, { day: "numeric", month: "short", year: "numeric" });
 }

@@ -4,6 +4,8 @@ import { getMeta, kvDel, kvGet, kvSet, setMeta } from "../store";
 import type { Attachment, PlatformStatus } from "../types";
 import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg, loadSettings } from "../config";
+import { tr } from "../i18n";
+import { platform } from "../i18n/platform";
 
 /* Telegram Bot API adapter: https://core.telegram.org/bots/api */
 
@@ -113,8 +115,8 @@ export async function handleTelegramUpdate(update: TgUpdate) {
 
 /** Sends a photo, voice message or file through the bot (Bot API limit: 50 MB). */
 export async function sendTelegramFile(chatId: string, f: OutgoingFile, caption: string) {
-  if (!telegramConfigured()) throw new Error("Telegram is not connected. Add TELEGRAM_BOT_TOKEN to .env.local");
-  if (f.data.length > 50 * 1024 * 1024) throw new Error("Telegram bots can send files up to 50 MB.");
+  if (!telegramConfigured()) throw new Error(platform.botNotConnected.en);
+  if (f.data.length > 50 * 1024 * 1024) throw new Error(platform.botFileTooBig.en);
   const kind = attachmentKind(f);
   // Photos over 10 MB or GIFs go as documents (sendPhoto would reject or flatten them).
   const [method, field] =
@@ -131,7 +133,7 @@ export async function sendTelegramFile(chatId: string, f: OutgoingFile, caption:
 }
 
 export async function sendTelegram(chatId: string, text: string) {
-  if (!telegramConfigured()) throw new Error("Telegram is not connected. Add TELEGRAM_BOT_TOKEN to .env.local");
+  if (!telegramConfigured()) throw new Error(platform.botNotConnected.en);
   const r = await api<{ message_id: number }>("sendMessage", { chat_id: chatId, text });
   return String(r.message_id);
 }
@@ -149,7 +151,7 @@ const settingsPrint = () => crypto.createHash("sha256").update(`${token()}|${mod
 
 async function setWebhook() {
   const url = webhookUrl();
-  if (!url) throw new Error("Receiving by webhook needs the Public URL setting.");
+  if (!url) throw new Error(platform.botWebhookNeedsUrl.en);
   await api("setWebhook", {
     url,
     secret_token: webhookSecret(),
@@ -187,7 +189,7 @@ export async function startTelegram() {
     // /admin still switches on purpose.
     const info = await api<{ url: string }>("getWebhookInfo");
     if (info.url && info.url !== webhookUrl()) {
-      const msg = `This bot's messages go to ${info.url}. Use a separate bot token on this computer, or save the bot settings on /admin to receive them here.`;
+      const msg = tr("en", platform.botMessagesGoTo, { url: info.url });
       await kvSet(POLL_ERROR_KEY, msg, 365 * 24 * 3600_000).catch(() => {});
       console.warn("[telegram]", msg);
       return;
@@ -270,8 +272,8 @@ export async function telegramStatus(): Promise<PlatformStatus> {
         await setWebhook();
         info = { url };
       }
-      if (!url) s = { ...s, connected: false, error: "Receiving by webhook needs the Public URL setting." };
-      else if (info.url !== url) s = { ...s, connected: false, error: `Telegram sends this bot's messages to ${info.url}. Save the bot settings on /admin to use this app.` };
+      if (!url) s = { ...s, connected: false, error: platform.botWebhookNeedsUrl.en };
+      else if (info.url !== url) s = { ...s, connected: false, error: tr("en", platform.botSendsTo, { url: info.url }) };
       else if (info.last_error_message && info.last_error_date && Date.now() / 1000 - info.last_error_date < 600) s = { ...s, error: info.last_error_message };
     } else {
       const err = await kvGet<string>(POLL_ERROR_KEY).catch(() => undefined);

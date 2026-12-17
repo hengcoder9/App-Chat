@@ -7,6 +7,9 @@ import { listAccounts } from "@/lib/platforms/telegram-user";
 import { STATS_SINCE_KEY } from "@/lib/stats";
 import { deleteConversation, deleteMeta, getMeta, listConversations, listMessages, setMeta } from "@/lib/store";
 import { tgKeys } from "@/lib/tg-accounts";
+import { admin } from "@/lib/i18n/admin";
+import { getLang } from "@/lib/i18n/server-lang";
+import { tr } from "@/lib/i18n";
 
 /*
  * Admin → Data: what's stored, and actions that clear it. Accounts, sign-in, connected Telegram/Facebook
@@ -39,6 +42,7 @@ type Action = "chats" | "media" | "stats" | "stats-all";
 export async function POST(req: Request) {
   const auth = await requireAdmin();
   if (auth instanceof Response) return auth;
+  const lang = await getLang();
   const { action } = (await req.json().catch(() => ({}))) as { action?: Action };
 
   if (action === "chats") {
@@ -57,7 +61,7 @@ export async function POST(req: Request) {
       for (const p of pages) await importConversations(p.id).catch((e) => console.error(`[admin] re-import ${p.name} failed:`, (e as Error).message));
     });
     await publish({ type: "reset" });
-    return Response.json({ ok: true, removed: convs.length, message: `Removed ${convs.length} chats and their messages. Recent Telegram and Messenger chats come back within a minute.` });
+    return Response.json({ ok: true, removed: convs.length, message: tr(lang, admin.srv_removedChats, { count: convs.length }) });
   }
 
   if (action === "media") {
@@ -66,18 +70,18 @@ export async function POST(req: Request) {
     // What we remembered about those files: names/types of Telegram media, sent files, Messenger photo dates.
     for (const prefix of ["tg.media.info:", "upload:", "fb.avatarAt:"]) await deleteMeta(prefix, true);
     await publish({ type: "reset" });
-    return Response.json({ ok: true, removed, message: `Deleted ${removed} stored files. Chat photos and Telegram media download again when they're shown; files you sent before can't be opened any more.` });
+    return Response.json({ ok: true, removed, message: tr(lang, admin.srv_deletedFiles, { count: removed }) });
   }
 
   if (action === "stats") {
     await setMeta(STATS_SINCE_KEY, Date.now());
-    return Response.json({ ok: true, message: "The dashboard now counts from this moment. No chats or messages were deleted." });
+    return Response.json({ ok: true, message: tr(lang, admin.srv_statsFromNow) });
   }
 
   if (action === "stats-all") {
     await deleteMeta(STATS_SINCE_KEY);
-    return Response.json({ ok: true, message: "The dashboard counts all stored messages again." });
+    return Response.json({ ok: true, message: tr(lang, admin.srv_statsAll) });
   }
 
-  return Response.json({ error: "Unknown action" }, { status: 400 });
+  return Response.json({ error: tr(lang, admin.srv_unknownAction) }, { status: 400 });
 }

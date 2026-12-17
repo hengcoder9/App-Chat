@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { publish } from "./events";
 import { addMessage, getConversation, listMessages, updateConversation, updateMessage, type ConversationChange } from "./store";
 import type { Attachment, Conversation, Message, Platform } from "./types";
+import { media } from "./i18n/media";
 
 export function conversationId(platform: Platform, externalId: string | number) {
   return `${platform}:${externalId}`;
@@ -11,7 +12,8 @@ export function previewText(text: string, attachments?: Attachment[]) {
   if (text) return text;
   const a = attachments?.[0];
   if (!a) return "";
-  return a.label ?? { image: "📷 Photo", video: "🎬 Video", audio: "🎤 Voice message", file: "📎 File", sticker: "Sticker", location: "📍 Location", other: "Attachment" }[a.kind];
+  // Stored in English; the browser shows it in the reader's language (mediaLabel, lib/i18n/media.ts).
+  return a.label ?? { image: media.photo.en, video: media.video.en, audio: media.voice.en, file: media.file.en, sticker: media.sticker.en, location: media.location.en, other: media.attachment.en }[a.kind];
 }
 
 /**

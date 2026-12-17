@@ -1,4 +1,4 @@
-import { requireUser } from "@/lib/auth";
+import { requireActiveUser } from "@/lib/billing";
 import { serveStored } from "@/lib/files";
 import { ownsTelegramAccount } from "@/lib/ownership";
 import { telegramMedia } from "@/lib/tg-media";
@@ -10,7 +10,7 @@ export const maxDuration = 300;
 
 /** A photo, video, voice message or file from a Telegram account (only for its owner and admins). */
 export async function GET(req: Request) {
-  const auth = await requireUser();
+  const auth = await requireActiveUser();
   if (auth instanceof Response) return auth;
   const url = new URL(req.url);
   const peer = url.searchParams.get("peer") ?? "";

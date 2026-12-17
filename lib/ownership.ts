@@ -6,6 +6,8 @@ import { getMeta, listUsers, setMeta } from "./store";
 import { tgKeys } from "./tg-accounts";
 import { APP_OWNER, canSeeOwner, ownerOf, type OwnerMaps } from "./owner-of";
 import type { Conversation, SessionUser } from "./types";
+import { server } from "./i18n/server";
+import { trs } from "./i18n/server-lang";
 
 /*
  * The one visibility rule for chats (see lib/owner-of.ts for who owns what). Every route that returns
@@ -143,4 +145,4 @@ export async function ownsPage(viewer: Viewer, pageId: string): Promise<boolean>
   return (await ownerMaps()).pages[pageId] === viewer.id;
 }
 
-export const notFound = () => Response.json({ error: "Not found" }, { status: 404 });
+export const notFound = async () => Response.json({ error: await trs(server.notFound) }, { status: 404 });

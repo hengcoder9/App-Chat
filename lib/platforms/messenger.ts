@@ -9,6 +9,8 @@ import type { Attachment, FacebookPage, FacebookPageInfo, MessengerSetup, Platfo
 import { attachmentKind, type OutgoingFile } from "../uploads";
 import { cfg } from "../config";
 import { fbAvatarUrl } from "../fb-avatars";
+import { tr } from "../i18n";
+import { platform } from "../i18n/platform";
 
 /*
  * Facebook Messenger Platform adapter: messages sent to Facebook Pages you manage.
@@ -109,7 +111,7 @@ async function gpost<T>(path: string, token: string, body: unknown, method = "PO
 
 /** Facebook no longer accepts this token (code 190): the Page must be connected again. */
 const tokenDead = (e: unknown) => e instanceof FacebookError && e.code === 190;
-const RECONNECT = "Facebook no longer accepts this Page's access (password changed, or the app was removed from the Page). Connect it again with “Continue with Facebook”.";
+const RECONNECT = platform.fbReconnect.en;
 
 /** Records a dead token on the Page, so the card asks to connect it again. Never throws. */
 async function noteSendError(e: unknown, pageId?: string) {
@@ -144,7 +146,7 @@ export async function checkPage(pageId: string): Promise<FacebookPageInfo | unde
   const token = unseal(page.token);
   let patch: Partial<FacebookPage>;
   if (!token) {
-    patch = { subscribed: false, tokenError: "This Page's saved access can't be read (the app's AUTH_SECRET changed). Connect it again." };
+    patch = { subscribed: false, tokenError: platform.fbTokenUnreadable.en };
   } else {
     try {
       const subs = await gget<{ data: { id: string; subscribed_fields?: string[] }[] }>(`${pageId}/subscribed_apps`, { access_token: token });
@@ -203,7 +205,7 @@ export async function completeFacebookLogin(
     limit: "100",
     access_token: long.access_token,
   });
-  if (!accounts.data.length) throw new Error("No Facebook Pages were shared. Pick at least one Page in the Facebook dialog.");
+  if (!accounts.data.length) throw new Error(platform.fbNoPages.en);
 
   // An owner whose user was deleted counts as none: the person connecting the Page now becomes its owner.
   const userIds = new Set((await listUsers()).map((u) => u.id));
@@ -487,7 +489,7 @@ async function handleEvent(pageId: string, ev: FbMessaging) {
 
 export async function sendMessenger(psid: string, text: string, pageId?: string) {
   const token = await tokenFor(pageId);
-  if (!token) throw new Error("Messenger is not connected. Use “Continue with Facebook” in Settings.");
+  if (!token) throw new Error(platform.fbNotConnected.en);
   let j: { message_id?: string };
   try {
     j = await gpost<{ message_id?: string }>("me/messages", token, { recipient: { id: psid }, messaging_type: "RESPONSE", message: { text } });
@@ -495,15 +497,15 @@ export async function sendMessenger(psid: string, text: string, pageId?: string)
     await noteSendError(e, pageId);
     throw e;
   }
-  if (!j.message_id) throw new Error("Facebook didn't accept the message.");
+  if (!j.message_id) throw new Error(platform.fbMessageRejected.en);
   return j.message_id;
 }
 
 /** Sends a photo, audio, video or file to a Messenger chat (Facebook limit: 25 MB). */
 export async function sendMessengerFile(psid: string, f: OutgoingFile, pageId?: string) {
   const token = await tokenFor(pageId);
-  if (!token) throw new Error("Messenger is not connected. Use “Continue with Facebook” in Settings.");
-  if (f.data.length > 25 * 1024 * 1024) throw new Error("Messenger can send files up to 25 MB.");
+  if (!token) throw new Error(platform.fbNotConnected.en);
+  if (f.data.length > 25 * 1024 * 1024) throw new Error(platform.fbFileTooBig.en);
   const kind = attachmentKind(f);
   const type = kind === "image" || kind === "audio" || kind === "video" ? kind : "file";
   const form = new FormData();
@@ -518,7 +520,7 @@ export async function sendMessengerFile(psid: string, f: OutgoingFile, pageId?: 
     await noteSendError(e, pageId);
     throw e;
   }
-  if (!j.message_id) throw new Error("Facebook didn't accept the file.");
+  if (!j.message_id) throw new Error(platform.fbFileRejected.en);
   return j.message_id;
 }
 
@@ -562,13 +564,13 @@ export async function messengerStatus(
       connected: broken.length < pages.length,
       account: pages.map((p) => p.name).join(", "),
       mode: "Facebook Login",
-      error: broken.length ? `${broken.map((p) => p.name).join(", ")}: connect again with “Continue with Facebook”.` : undefined,
+      error: broken.length ? tr("en", platform.fbConnectAgain, { names: broken.map((p) => p.name).join(", ") }) : undefined,
       ...extra,
     };
   }
   if (!envToken() || include) return { configured: false, connected: false, ...extra };
   if (signatureRequired() && !appSecret()) {
-    return { configured: true, connected: false, mode: "Page token", error: "Add the App secret (Admin → API apps) to receive messages: without it the webhook can't be checked.", ...extra };
+    return { configured: true, connected: false, mode: "Page token", error: platform.fbNeedAppSecret.en, ...extra };
   }
   if (!g.__fbStatus || Date.now() - g.__fbStatus.at > 60_000) {
     let s: PlatformStatus;

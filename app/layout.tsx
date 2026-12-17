@@ -2,6 +2,10 @@ import type { Metadata, Viewport } from "next";
 import { Hanuman, Inter, Kantumruy_Pro, Koh_Santepheap, Noto_Sans_Khmer } from "next/font/google";
 import { NoZoom } from "@/components/NoZoom";
 import { KHMER_FONT_KEY } from "@/components/khmer-fonts";
+import { LanguageProvider } from "@/components/LanguageProvider";
+import { getLang } from "@/lib/i18n/server-lang";
+import { tr } from "@/lib/i18n";
+import { common } from "@/lib/i18n/common";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
@@ -16,11 +20,14 @@ const fontVars = [inter, kantumruy, notoKhmer, hanuman, kohSantepheap].map((f) =
 // Applies the Khmer font picked in Settings before the page is drawn, so the text doesn't change font after loading.
 const applySavedFont = `try{var f=localStorage.getItem(${JSON.stringify(KHMER_FONT_KEY)});if(f)document.documentElement.dataset.khmerFont=f}catch(e){}`;
 
-export const metadata: Metadata = {
-  title: "Chating — one inbox for Messenger & Telegram",
-  description: "Read and reply to Facebook Messenger and Telegram chats in one place.",
-  appleWebApp: { capable: true, title: "Chating", statusBarStyle: "default" },
-};
+export async function generateMetadata(): Promise<Metadata> {
+  const lang = await getLang();
+  return {
+    title: tr(lang, common.metaTitle),
+    description: tr(lang, common.metaDescription),
+    appleWebApp: { capable: true, title: "Chating", statusBarStyle: "default" },
+  };
+}
 
 /** Phone-friendly: no pinch or double-tap zoom, and the page shrinks above the on-screen keyboard. */
 export const viewport: Viewport = {
@@ -34,15 +41,17 @@ export const viewport: Viewport = {
   themeColor: "#ffffff",
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // The language (chating_lang cookie, else Accept-Language): <html lang>, the lang-km font rules in globals.css, and every t().
+  const lang = await getLang();
   return (
-    <html lang="en" className={fontVars} suppressHydrationWarning>
+    <html lang={lang} className={`${fontVars}${lang === "km" ? " lang-km" : ""}`} suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: applySavedFont }} />
       </head>
       <body className="font-sans antialiased">
         <NoZoom />
-        {children}
+        <LanguageProvider initialLang={lang}>{children}</LanguageProvider>
       </body>
     </html>
   );
