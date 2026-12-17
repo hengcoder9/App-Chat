@@ -56,6 +56,26 @@ export const inbox = {
   sourceAccount: { en: "account", km: "គណនី" },
   sourceBot: { en: "bot", km: "បូត" },
   dropToAttach: { en: "Drop to attach", km: "ទម្លាក់ដើម្បីភ្ជាប់" },
+
+  // Call menu in the chat header (components/CallMenu.tsx): calls happen in the other app, not in this one.
+  call: { en: "Call", km: "ហៅទូរស័ព្ទ" },
+  callOptions: { en: "Ways to call", km: "វិធីហៅទូរស័ព្ទ" },
+  callInTelegram: { en: "Call in Telegram", km: "ហៅក្នុង Telegram" },
+  callInTelegramHint: {
+    en: "Opens this chat in the Telegram app, then press Call there.",
+    km: "បើកការសន្ទនានេះក្នុងកម្មវិធី Telegram បន្ទាប់មកចុច ហៅ នៅទីនោះ។",
+  },
+  callInTelegramIdHint: {
+    en: "Opens this chat in the Telegram app on this device (if it knows this person), then press Call there.",
+    km: "បើកការសន្ទនានេះក្នុងកម្មវិធី Telegram លើឧបករណ៍នេះ (ប្រសិនបើវាស្គាល់អ្នកនេះ) បន្ទាប់មកចុច ហៅ នៅទីនោះ។",
+  },
+  phoneCall: { en: "Phone call {number}", km: "ហៅលេខ {number}" },
+  phoneCallHint: { en: "Calls this number with your phone's calling app.", km: "ហៅលេខនេះ ដោយប្រើកម្មវិធីហៅទូរស័ព្ទរបស់អ្នក។" },
+  openBusinessSuite: { en: "Open in Meta Business Suite", km: "បើកក្នុង Meta Business Suite" },
+  openBusinessSuiteHint: {
+    en: "Opens this chat in Meta's inbox, where your Page can call this person.",
+    km: "បើកការសន្ទនានេះក្នុងប្រអប់សាររបស់ Meta ដែលផេករបស់អ្នកអាចហៅទៅអ្នកនេះបាន។",
+  },
   notSent: { en: "Not sent", km: "មិនបានផ្ញើ" },
   notSentReason: { en: "Not sent: {error}", km: "មិនបានផ្ញើ៖ {error}" },
   sendAgain: { en: "Send again", km: "ផ្ញើម្តងទៀត" },

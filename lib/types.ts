@@ -16,8 +16,20 @@ export interface Attachment {
   /** Photo/video size in pixels, when known: the chat reserves the box before the file loads. */
   width?: number;
   height?: number;
-  /** A tiny blurry copy ("data:image/jpeg;base64,…", ~1–2 KB) shown until the real photo or video loads. */
+  /**
+   * A tiny blurry copy ("data:image/jpeg;base64,…", ~1–2 KB) shown until the real photo or video loads.
+   * Stickers: a small WebP/JPEG thumb or an SVG outline ("data:image/svg+xml,…"), shown until the sticker plays.
+   */
   preview?: string;
+  /** Stickers: the emoji it stands for (the label also starts with it, for chat-list previews). */
+  emoji?: string;
+}
+
+/** A Telegram custom emoji in a message's text: UTF-16 offset and length (as JS strings count), and its document id. */
+export interface CustomEmojiRange {
+  offset: number;
+  length: number;
+  id: string;
 }
 
 export interface Message {
@@ -30,6 +42,8 @@ export interface Message {
   senderName?: string;
   text: string;
   attachments?: Attachment[];
+  /** Telegram custom emoji in `text` (only when there are any): drawn over their fallback characters. */
+  emoji?: CustomEmojiRange[];
   at: number;
   status?: MessageStatus;
   error?: string;
@@ -63,6 +77,15 @@ export interface Conversation {
   tgArchived?: boolean;
   /** "Mark as unread" in Telegram: such a chat counts as unread for folders even with no unread messages. */
   tgUnreadMark?: boolean;
+  /**
+   * Your own Telegram accounts, chats with a person only (not bots, groups, channels or Saved Messages):
+   * the person's public username (without @) and the phone number Telegram shares with you (digits, no +).
+   * For the chat header's call menu. Missing when Telegram doesn't share them.
+   */
+  tgUsername?: string;
+  tgPhone?: string;
+  /** Same chats: true for a deleted account or Telegram's service account (777000), which can't be called at all. */
+  tgNoCall?: boolean;
 }
 
 /**

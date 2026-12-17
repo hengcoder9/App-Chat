@@ -31,7 +31,7 @@ import {
 } from "../store";
 import { avatarMissing, dropAvatar, storeAvatar, wantedAvatars } from "../tg-avatars";
 import { ACCOUNTS_KEY, MAIN, accountOf, acctParam, storedAccount, tgConvId, tgKeys } from "../tg-accounts";
-import type { Attachment, Conversation, PlatformStatus, TelegramAccount, TelegramLoginState, TgFolder } from "../types";
+import type { Attachment, Conversation, CustomEmojiRange, PlatformStatus, TelegramAccount, TelegramLoginState, TgFolder } from "../types";
 import { attachmentKind, MAX_UPLOAD_BYTES, type OutgoingFile } from "../uploads";
 import { tr } from "../i18n";
 import { platform } from "../i18n/platform";
@@ -674,6 +674,33 @@ function chatKind(e: unknown): Pick<ChatAttrs, "tgKind" | "tgContact"> {
   return {};
 }
 
+/** A person's username and phone number, kept for the chat header's call menu. */
+type CallInfo = Pick<Conversation, "tgUsername" | "tgPhone" | "tgNoCall">;
+
+/** Telegram's service notifications account ("Telegram", login codes): a person in name only, it can't be called. */
+const TG_SERVICE_USER_ID = "777000";
+
+/**
+ * Username and phone number of a chat with a person, as Telegram shares them (each missing if not shared).
+ * Bots, your own Saved Messages, groups and channels get none (so stored ones are cleared); deleted accounts and
+ * Telegram's service account get only tgNoCall, so the call menu doesn't offer to open them in Telegram.
+ * Null (leave as stored) for an unknown entity or a "min" copy, which is partial like for the contact flag.
+ */
+function callInfo(e: unknown): CallInfo | null {
+  if (e instanceof Api.User) {
+    if (e.min) return null;
+    if (e.bot || e.self) return {};
+    // A deleted account or Telegram's service account: no username or phone, and nobody to call in Telegram either.
+    if (e.deleted || e.id?.toString() === TG_SERVICE_USER_ID) return { tgNoCall: true };
+    // Several usernames (collectible ones): the main one, else the first active one.
+    const username = e.username || e.usernames?.find((u) => u instanceof Api.Username && u.active)?.username;
+    const phone = e.phone?.replace(/\D/g, "");
+    return { tgUsername: username || undefined, tgPhone: phone || undefined };
+  }
+  if (e instanceof Api.Chat || e instanceof Api.ChatForbidden || e instanceof Api.Channel || e instanceof Api.ChannelForbidden) return {};
+  return null;
+}
+
 /** Muted / archived / marked unread as Telegram shows them for a chat of the dialog list. */
 function dialogState(d: { entity?: unknown; archived?: boolean; folderId?: number; dialog?: Api.Dialog }, defaults: MuteDefaults): DialogState {
   const kind = chatKind(d.entity).tgKind;
@@ -803,6 +830,17 @@ function reconcile(acct: string, conv: Conversation, peerId: string, entity: unk
       changed = true;
     }
   }
+  const call = callInfo(entity);
+  if (call) {
+    for (const k of ["tgUsername", "tgPhone", "tgNoCall"] as const) {
+      const v = call[k];
+      if (conv[k] === v) continue;
+      // Gone from Telegram: removed from the chat (the store replaces the whole document).
+      if (v === undefined) delete conv[k];
+      else (conv as Record<keyof CallInfo, unknown>)[k] = v;
+      changed = true;
+    }
+  }
   if (entity && (conv.title === "Telegram chat" || !conv.subtitle)) {
     const info = entityInfo(entity);
     if (info.title !== "Telegram chat" && (conv.title !== info.title || conv.subtitle !== info.subtitle)) {
@@ -919,6 +957,81 @@ function chatPhotoType(photo: Api.Photo): string | null {
   return pick && big && pick !== big ? pick.type : null;
 }
 
+/*
+ * Stickers. Their files are stored once per sticker (media/tg/stickers/<document id>, see lib/tg-media.ts), not
+ * per message: the link carries the document id ("&sticker="), and the server checks the message really has it.
+ * Static stickers are WebP, video stickers WebM (VP9 with alpha), animated ones gzipped Lottie JSON (.tgs).
+ */
+
+/** Telegram's encoding of a vector thumbnail (PhotoPathSize) into SVG path commands (core.telegram.org/api/files#vector-thumbnails). */
+const PATH_LOOKUP = "AACAAAAHAAALMAAAQASTAVAAAZaacaaaahaaalmaaaqastava.az0123456789-,";
+
+function svgPathOf(bytes: Buffer): string {
+  let path = "M";
+  for (const b of bytes) {
+    if (b >= 128 + 64) path += PATH_LOOKUP[b - 128 - 64];
+    else {
+      if (b >= 128) path += ",";
+      else if (b >= 64) path += "-";
+      path += String(b & 63);
+    }
+  }
+  return path + "z";
+}
+
+const isWebp = (b: Buffer) => b.length > 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP";
+const isJpeg = (b: Buffer) => b[0] === 0xff && b[1] === 0xd8;
+
+/**
+ * A sticker's inline thumbnail as a small data URL (it comes with the message: no download), in order of
+ * preference: a WebP thumb (keeps transparency), the vector outline (on a 512×512 canvas), a JPEG thumb.
+ */
+function stickerPreviewOf(thumbs: Api.TypePhotoSize[] | undefined): string | undefined {
+  const urls: { webp?: string; svg?: string; jpeg?: string } = {};
+  for (const t of thumbs ?? []) {
+    if ((t instanceof Api.PhotoStrippedSize || t instanceof Api.PhotoCachedSize) && t.bytes?.length) {
+      const raw = Buffer.from(t.bytes);
+      const b = t instanceof Api.PhotoStrippedSize ? utils.strippedPhotoToJpg(raw) : raw;
+      if (isWebp(b)) urls.webp ??= `data:image/webp;base64,${b.toString("base64")}`;
+      else if (isJpeg(b)) urls.jpeg ??= `data:image/jpeg;base64,${b.toString("base64")}`;
+    } else if (t instanceof Api.PhotoPathSize && t.bytes?.length) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><path fill="rgba(128,128,128,0.22)" d="${svgPathOf(Buffer.from(t.bytes))}"/></svg>`;
+      urls.svg ??= `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    }
+  }
+  return [urls.webp, urls.svg, urls.jpeg].find((u) => u && u.length <= PREVIEW_MAX);
+}
+
+/** A sticker message's attachment: a link to its file (stored once per sticker), its type, size, emoji and inline preview. */
+function stickerOf(acct: string, msg: Api.Message, peerId: string, doc: Api.Document): Attachment {
+  const emoji = doc.attributes.find((x): x is Api.DocumentAttributeSticker => x instanceof Api.DocumentAttributeSticker)?.alt || undefined;
+  const dims = doc.attributes.find(
+    (x): x is Api.DocumentAttributeVideo | Api.DocumentAttributeImageSize => x instanceof Api.DocumentAttributeVideo || x instanceof Api.DocumentAttributeImageSize,
+  );
+  const preview = stickerPreviewOf(doc.thumbs);
+  return {
+    kind: "sticker",
+    url: `${telegramMediaUrl(acct, peerId, msg.id)}&sticker=${doc.id.toString()}`,
+    // Kept as before: the chat list shows it for a sticker-only message.
+    label: `${emoji ?? ""} Sticker`.trim(),
+    mime: doc.mimeType || undefined,
+    size: Number(doc.size) || undefined,
+    ...(emoji ? { emoji } : {}),
+    ...(dims && dims.w > 0 && dims.h > 0 ? { width: dims.w, height: dims.h } : {}),
+    ...(preview ? { preview } : {}),
+  };
+}
+
+/** Telegram custom emoji in a message's text (msg.message): offsets and lengths in UTF-16 code units, like JS strings. */
+function customEmojiOf(msg: Api.Message): CustomEmojiRange[] | undefined {
+  const text = msg.message ?? "";
+  const list = (msg.entities ?? [])
+    .filter((e): e is Api.MessageEntityCustomEmoji => e instanceof Api.MessageEntityCustomEmoji)
+    .filter((e) => e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length)
+    .map((e) => ({ offset: e.offset, length: e.length, id: e.documentId.toString() }));
+  return list.length ? list : undefined;
+}
+
 function attachmentsOf(acct: string, msg: Api.Message, peerId: string): Attachment[] {
   const a: Attachment[] = [];
   const url = telegramMediaUrl(acct, peerId, msg.id);
@@ -931,7 +1044,7 @@ function attachmentsOf(acct: string, msg: Api.Message, peerId: string): Attachme
     duration: durationOf(msg),
   };
   if (msg.photo) a.push({ kind: "image", url, label: "📷 Photo", ...visualOf(msg) });
-  else if (msg.sticker) a.push({ kind: "sticker", label: `${(msg.file?.emoji as string | undefined) ?? ""} Sticker`.trim() });
+  else if (msg.sticker) a.push(stickerOf(acct, msg, peerId, msg.sticker));
   else if (msg.voice) a.push({ ...meta, kind: "audio", voice: true, label: "🎤 Voice message" });
   else if (msg.gif) a.push({ ...meta, kind: "video", label: "GIF", ...visualOf(msg) });
   else if (msg.video) a.push({ ...meta, kind: "video", label: `🎬 ${meta.name ?? "Video"}`, ...visualOf(msg) });
@@ -977,6 +1090,7 @@ async function ingestMessage(
     senderName,
     text: msg.message ?? "",
     attachments: attachmentsOf(acct, msg, peerId),
+    emoji: customEmojiOf(msg),
     at: msg.date * 1000,
     // Unread counts come from Telegram itself (the dialog's count), set by the caller. A live message
     // counts at once; the next sync puts Telegram's own count back.
@@ -1702,7 +1816,8 @@ export async function sendTelegramUserFile(acct: string, peerId: string, f: Outg
 }
 
 /**
- * A message's photo, video, voice, audio or file (up to 50 MB), or null if it has none.
+ * A message's photo, video, voice, audio, sticker or file (up to 50 MB), or null if it has none.
+ * `sticker`: a document id the message must be the sticker of (else null), for files stored once per sticker.
  * Throws TelegramBusyError when another instance holds the account for more than ~20 s.
  * Worst case ≈ DESTROY_MS + 20 s wait + CONNECT_MS + 95 s + DESTROY_MS ≈ 150 s, plus storing the file.
  * `size: "chat"`: for a photo, a medium size (~800 px) instead of the original; `full` says which one came back.
@@ -1714,12 +1829,16 @@ export async function downloadMessageMedia(
   peerId: string,
   id: number,
   size?: "chat",
+  sticker?: string,
 ): Promise<{ data: Buffer; mime: string; name: string; full: boolean } | null | "too-large"> {
   return withTelegram(
     acct,
     async (client) => {
       const [msg] = await client.getMessages(await resolvePeer(client, acct, peerId), { ids: [id] });
-      if (!msg?.media || msg.sticker) return null;
+      if (!msg?.media) return null;
+      // Asked for as a shared sticker file (stored once per sticker): only if this message really is that sticker,
+      // so nothing else can ever be stored under (or read from) that sticker's key.
+      if (sticker !== undefined && msg.sticker?.id.toString() !== sticker) return null;
       if (!msg.photo && !msg.document) return null;
       const thumb = size === "chat" && msg.photo instanceof Api.Photo ? chatPhotoType(msg.photo) : null;
       if (thumb) {
@@ -1733,11 +1852,65 @@ export async function downloadMessageMedia(
       const data = await client.downloadMedia(msg, {});
       if (!Buffer.isBuffer(data) || !data.length) return null;
       if (msg.photo) return { data, mime: "image/jpeg", name: `photo-${id}.jpg`, full: true };
+      if (msg.sticker) {
+        const mime = msg.sticker.mimeType || "application/octet-stream";
+        return { data, mime, name: `sticker-${msg.sticker.id.toString()}.${stickerExt(mime)}`, full: true };
+      }
       const mime = msg.file?.mimeType || "application/octet-stream";
       const ext = mime.split("/")[1]?.split(";")[0]?.replace(/[^a-z0-9]/g, "") || "bin";
       return { data, mime, name: (msg.file?.name as string | undefined) || `${msg.voice ? "voice" : "file"}-${id}.${ext}`, full: true };
     },
     { waitMs: 20_000, timeoutMs: 95_000, what: "Downloading from Telegram" },
+  );
+}
+
+/** File extension of a sticker or custom emoji by its type. */
+const stickerExt = (mime: string) => (mime === "application/x-tgsticker" ? "tgs" : mime === "video/webm" ? "webm" : mime === "image/webp" ? "webp" : "bin");
+
+/** A custom emoji's file; "missing" when Telegram doesn't have it (or it's over 50 MB), "failed" when its download failed. */
+export type EmojiFile = { data: Buffer; mime: string; name: string } | "missing" | "failed";
+
+/**
+ * Custom emoji files by document id (one request for all of them, then one download each). Every id asked for
+ * is in the result: "missing" only when Telegram's answer left it out (or it's over 50 MB), "failed" when its
+ * own download failed (worth trying again: the others are still returned). Throws when the request itself
+ * fails, and TelegramBusyError like downloadMessageMedia.
+ */
+export async function downloadCustomEmoji(acct: string, ids: string[]): Promise<Map<string, EmojiFile>> {
+  return withTelegram(
+    acct,
+    async (client, ctx) => {
+      const out = new Map<string, EmojiFile>();
+      const docs = await client.invoke(new Api.messages.GetCustomEmojiDocuments({ documentId: ids.map((id) => helpers.returnBigInt(id)) }));
+      const listed = new Set<string>();
+      for (const d of docs) {
+        if (!(d instanceof Api.Document)) continue;
+        const id = d.id.toString();
+        if (!ids.includes(id) || listed.has(id)) continue;
+        listed.add(id);
+        if (ctx.aborted) continue;
+        if (Number(d.size) > MAX_UPLOAD_BYTES) {
+          out.set(id, "missing");
+          continue;
+        }
+        try {
+          const data = await client.downloadMedia(new Api.MessageMediaDocument({ document: d }), {});
+          if (!Buffer.isBuffer(data) || !data.length) {
+            out.set(id, "failed");
+            continue;
+          }
+          const mime = d.mimeType || "application/octet-stream";
+          out.set(id, { data, mime, name: `emoji-${id}.${stickerExt(mime)}` });
+        } catch (e) {
+          // One emoji's download (FILE_REFERENCE_EXPIRED, a dropped connection…) doesn't cost the others theirs.
+          console.error("[telegram account] custom emoji download failed:", (e as { errorMessage?: string })?.errorMessage ?? (e as Error)?.message);
+          out.set(id, "failed");
+        }
+      }
+      for (const id of ids) if (!out.has(id)) out.set(id, listed.has(id) ? "failed" : "missing");
+      return out;
+    },
+    { waitMs: 20_000, timeoutMs: 60_000, what: "Getting custom emoji from Telegram" },
   );
 }
 

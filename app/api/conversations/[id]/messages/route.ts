@@ -4,7 +4,7 @@ import { webmOpusToOgg } from "@/lib/ogg";
 import { canSee, notFound } from "@/lib/ownership";
 import { loadHistory, telegramMediaUrl } from "@/lib/platforms/telegram-user";
 import { sendToConversation } from "@/lib/send";
-import { MAIN } from "@/lib/tg-accounts";
+import { MAIN, accountOf } from "@/lib/tg-accounts";
 import { getConversation, listMessages } from "@/lib/store";
 import { INCOMING_PATH, MAX_UPLOAD_BYTES, cleanFileName, type OutgoingFile } from "@/lib/uploads";
 import type { Message } from "@/lib/types";
@@ -33,7 +33,8 @@ export async function GET(_req: Request, ctx: Ctx) {
   const localized = (m: Message): Message => (m.error ? { ...m, error: trPlatform(lang, m.error) } : m);
   if (conv.platform === "telegram" && conv.source === "user") {
     await loadHistory(conv).catch((e) => console.error("[telegram account] history:", (e as Error).message));
-    return Response.json((await listMessages(id)).map(withMediaLinks).map(localized));
+    const acct = accountOf(conv);
+    return Response.json((await listMessages(id)).map(withMediaLinks).map((m) => withStickerLinks(m, acct)).map(localized));
   }
   return Response.json((await listMessages(id)).map(localized));
 }
@@ -50,6 +51,16 @@ function withMediaLinks(m: Message): Message {
         : { ...a, url: telegramMediaUrl(MAIN, ref[1], ref[2]), voice: a.voice ?? (a.label?.startsWith("🎤") || undefined) },
     ),
   };
+}
+
+/**
+ * Stickers saved before they had a link: point them at the Telegram media route of this chat's account (without
+ * a sticker id, so each is stored per message like other media). Only in the answer; the store is left as is.
+ */
+function withStickerLinks(m: Message, acct: string): Message {
+  const ref = /^(-?\d+):(\d+)$/.exec(m.externalId ?? "");
+  if (!ref || !m.attachments?.some((a) => a.kind === "sticker" && !a.url)) return m;
+  return { ...m, attachments: m.attachments.map((a) => (a.kind === "sticker" && !a.url ? { ...a, url: telegramMediaUrl(acct, ref[1], ref[2]) } : a)) };
 }
 
 /** Vercel turns away request bodies over 4.5 MB, so there bigger files go through Blob storage. */

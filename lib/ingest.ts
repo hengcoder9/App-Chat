@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { publish } from "./events";
 import { addMessage, getConversation, listMessages, updateConversation, updateMessage, type ConversationChange } from "./store";
-import type { Attachment, Conversation, Message, Platform } from "./types";
+import type { Attachment, Conversation, CustomEmojiRange, Message, Platform } from "./types";
 import { media } from "./i18n/media";
 
 export function conversationId(platform: Platform, externalId: string | number) {
@@ -39,6 +39,8 @@ export interface IncomingInput {
   senderName?: string;
   text: string;
   attachments?: Attachment[];
+  /** Telegram custom emoji in `text` (offsets into it). */
+  emoji?: CustomEmojiRange[];
   at?: number;
   demo?: boolean;
   source?: "bot" | "user";
@@ -67,6 +69,7 @@ export async function ingest(input: IncomingInput): Promise<{ message: Message; 
     senderName: input.senderName,
     text: input.text,
     attachments: input.attachments?.length ? input.attachments : undefined,
+    ...(input.emoji?.length ? { emoji: input.emoji } : {}),
     at,
     status: input.direction === "out" ? "sent" : undefined,
   };

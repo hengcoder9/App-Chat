@@ -6,6 +6,7 @@ import { Icon, paths } from "./icons";
 import { chatSizeUrl, noteChatPhotoShown, useMediaViewer } from "./MediaViewer";
 import { useLang, useT } from "./LanguageProvider";
 import { mediaLabel } from "@/lib/i18n/media";
+import Sticker from "./Sticker";
 import { inbox } from "@/lib/i18n/inbox";
 
 export function formatBytes(n?: number) {
@@ -124,8 +125,18 @@ export function AttachmentView({ a, out }: { a: Attachment; out: boolean }) {
   }
 
   if (a.kind === "sticker") {
-    // eslint-disable-next-line @next/next/no-img-element
-    return <img src={a.url} alt={t(inbox.sticker)} loading="lazy" onError={() => setBroken(true)} className="mb-1 size-32 object-contain" />;
+    // Telegram stickers may be images, videos or animations (Sticker.tsx); Messenger's are images.
+    const label = mediaLabel(lang, a.label) ?? t(inbox.sticker);
+    return (
+      <Sticker
+        src={url}
+        mime={a.mime}
+        preview={a.preview}
+        alt={label}
+        fallback={<span className={`text-[13px] ${out ? "text-white/90" : "text-ink/80"}`}>{label}</span>}
+        className="mb-1 block size-32"
+      />
+    );
   }
 
   if (a.kind === "video") {

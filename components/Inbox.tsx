@@ -14,6 +14,7 @@ import { MediaViewerProvider, useMediaItems } from "./MediaViewer";
 import { SideRail } from "./SideRail";
 import { ownerOf, type OwnerMaps } from "@/lib/owner-of";
 import { LockedView } from "./LockedView";
+import { CallMenu } from "./CallMenu";
 import { LOCKED_EVENT, PlanEndingBanner, PlansPanel, fetchBilling, noteLocked } from "./Plans";
 import { useLang, useT } from "./LanguageProvider";
 import { formatDate, type Entry, type Lang, type Vars } from "@/lib/i18n";
@@ -1121,6 +1122,8 @@ function ChatView({
   };
 
   const outBubble = c.platform === "telegram" ? "bg-telegram text-white" : "bg-messenger text-white";
+  // Your own Telegram accounts: custom emoji in messages are fetched with the chat's account.
+  const emojiAcct = c.platform === "telegram" && c.source === "user" ? c.accountId || "main" : undefined;
   // The chat's photos and videos, for the full-screen viewer (opened from a photo or a video's expand button).
   const senderOf = useCallback((m: Message) => (m.direction === "out" ? t(inbox.you) : m.senderName || c.title), [c.title, t]);
   const media = useMediaItems(messages, senderOf);
@@ -1141,6 +1144,8 @@ function ChatView({
             {accountName && <span className="sm:hidden"> · {t(inbox.viaAccount, { name: accountName })}</span>}
           </div>
         </div>
+        {/* Calls happen in Telegram, the phone or Meta Business Suite: a menu of those (none for bots, groups, channels). */}
+        <CallMenu key={c.id} c={c} />
         {/* Phones show only the icon, so the chat name gets the room. */}
         <span title={platformName(c.platform)} className={`flex shrink-0 items-center gap-1.5 rounded-full p-1.5 text-xs font-medium sm:px-2.5 sm:py-1 ${c.platform === "telegram" ? "bg-telegram/10 text-telegram" : "bg-messenger/10 text-messenger"}`}>
           <PlatformIcon platform={c.platform} className="size-3.5" />
@@ -1150,7 +1155,7 @@ function ChatView({
         </span>
       </header>
 
-      <div ref={scroller} className={`scroll-thin relative flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-8 ${dragging ? "bg-messenger/5 ring-2 ring-messenger/40 ring-inset" : ""}`}>
+      <div ref={scroller} data-chat-scroller className={`scroll-thin relative flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-8 ${dragging ? "bg-messenger/5 ring-2 ring-messenger/40 ring-inset" : ""}`}>
         {dragging && <div className="pointer-events-none sticky top-2 z-10 mx-auto w-fit rounded-full bg-surface px-4 py-1.5 text-sm font-medium text-ink shadow">{t(inbox.dropToAttach)}</div>}
         {!messages && <div className="py-10 text-center text-sm text-muted">{t(common.loading)}</div>}
         {messages?.map((m, i) => {
@@ -1171,7 +1176,7 @@ function ChatView({
                   {m.senderName && !out && (!prev || prev.senderName !== m.senderName || newDay) && <div className="mb-0.5 ml-3 text-[11px] font-medium text-muted">{m.senderName}</div>}
                   <div className={`rounded-2xl px-3.5 py-2 text-[14.5px] leading-snug shadow-sm ${out ? `${outBubble} rounded-br-md` : "rounded-bl-md bg-surface"} ${m.status === "failed" ? "opacity-60" : ""}`}>
                     {m.attachments?.map((a, k) => <AttachmentView key={k} a={a} out={out} />)}
-                    {m.text && <MessageText text={m.text} className="font-chat break-words whitespace-pre-wrap" />}
+                    {m.text && <MessageText text={m.text} emoji={m.emoji} acct={emojiAcct} className="font-chat break-words whitespace-pre-wrap" />}
                     <div className={`mt-0.5 flex items-center justify-end gap-1 text-[10.5px] ${out ? "text-white/70" : "text-muted"}`}>
                       {formatDate(lang, m.at, { hour: "2-digit", minute: "2-digit" })}
                       {out && m.status === "sending" && <Icon d={paths.clock} className="size-3" />}
