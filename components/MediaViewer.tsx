@@ -20,6 +20,11 @@ export interface MediaItem {
   kind: "image" | "video";
   /** A GIF (Telegram sends them as silent videos): loops without sound or controls, like in the chat. */
   gif?: boolean;
+  /** Tiny blurry copy (data URL), shown until the photo or video loads. */
+  preview?: string;
+  /** Pixel size of the original, when known: the placeholder takes the box the real one will take. */
+  width?: number;
+  height?: number;
   name?: string;
   caption?: string;
   sender: string;
@@ -27,6 +32,14 @@ export interface MediaItem {
 }
 
 const ViewerContext = createContext<((url: string) => void) | null>(null);
+
+/** A Telegram photo at chat size (~800 px): what the chat bubble shows; the viewer shows the original. */
+export const chatSizeUrl = (url: string) => (url.startsWith("/api/telegram/media?") ? `${url}&size=chat` : url);
+const isTelegramMedia = (url: string) => url.startsWith("/api/telegram/media?");
+
+/** Photos (original URLs) whose chat size has loaded in this tab, so the viewer can show it while the original loads. */
+const chatShown = new Set<string>();
+export const noteChatPhotoShown = (url: string) => void chatShown.add(url);
 
 /** Opens the viewer at this media's URL, or null outside a MediaViewerProvider (then show the media as before). */
 export const useMediaViewer = () => useContext(ViewerContext);
@@ -66,6 +79,8 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
   const [closing, setClosing] = useState(false);
   const [chrome, setChrome] = useState(true);
   const [broken, setBroken] = useState<string | null>(null);
+  // The item whose photo or first video frame is on screen: until then a placeholder stands in.
+  const [loaded, setLoaded] = useState<string | null>(null);
   // Zoom and pan of the current photo; drag offset of the whole stage while swiping.
   const [zoom, setZoom] = useState({ s: 1, x: 0, y: 0 });
   const [drag, setDrag] = useState({ x: 0, y: 0, active: false });
@@ -114,9 +129,11 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
     };
   }, []);
 
-  // Neighbouring photos load ahead, so next/previous shows them at once.
+  // Neighbouring photos load ahead, so next/previous shows them at once. Not Telegram originals: one that
+  // isn't stored yet would be a download plus a storage write for a photo that may never be opened (its
+  // chat copy, already in the browser cache, stands in until it loads).
   useEffect(() => {
-    for (const n of [items[index - 1], items[index + 1]]) if (n?.kind === "image") new Image().src = n.url;
+    for (const n of [items[index - 1], items[index + 1]]) if (n?.kind === "image" && !isTelegramMedia(n.url)) new Image().src = n.url;
   }, [items, index]);
 
   // Keys: Esc, ← →, and Tab kept inside the viewer.
@@ -287,6 +304,16 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
   const visible = shown && !closing;
   const fade = drag.y ? clamp(1 - drag.y / 400, 0.3, 1) : 1;
   const ui = `transition-opacity duration-200 motion-reduce:transition-none ${chrome && visible ? "opacity-100" : "pointer-events-none opacity-0"}`;
+  const ready = loaded === item.url;
+  // A chat-size photo that already loaded in the chat comes from the browser cache; otherwise only the
+  // inline preview, never a new request (each new size would be one more download and stored file).
+  const chatCopy = item.kind === "image" && chatShown.has(item.url) && chatSizeUrl(item.url) !== item.url ? chatSizeUrl(item.url) : null;
+  const placeholder = ready ? null : (chatCopy ?? item.preview ?? null);
+  // The real photo or video is never drawn larger than its own size; with that size known, neither is the
+  // placeholder (object-contain then fits it as the real one fits), so nothing shrinks when it loads.
+  const w = Number(item.width);
+  const h = Number(item.height);
+  const natural = w > 0 && h > 0 ? { width: w, maxWidth: "100%", maxHeight: "100%", aspectRatio: `${w} / ${h}` } : null;
   const iconBtn = "grid size-10 place-items-center rounded-full text-white/90 transition hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-white/70 disabled:opacity-30";
   const sideBtn = "absolute top-1/2 z-10 hidden size-12 -translate-y-1/2 place-items-center rounded-full bg-white/10 text-white backdrop-blur-md transition hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-white/70 sm:grid";
 
@@ -333,9 +360,34 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
       >
         <div
           ref={wrapRef}
-          className={`flex h-full w-full items-center justify-center py-2 ${drag.active ? "" : "transition-transform duration-200 ease-out motion-reduce:transition-none"} ${visible ? "scale-100 opacity-100" : "scale-95 opacity-0"}`}
+          className={`relative flex h-full w-full items-center justify-center py-2 ${drag.active ? "" : "transition-transform duration-200 ease-out motion-reduce:transition-none"} ${visible ? "scale-100 opacity-100" : "scale-95 opacity-0"}`}
           style={{ transform: `translate(${drag.x}px, ${drag.y}px) scale(${visible ? 1 - drag.y / 2000 : 0.95})`, transitionProperty: "transform, opacity" }}
         >
+          {placeholder && broken !== item.url && (
+            natural ? (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center py-2" aria-hidden>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  key={`p:${item.url}`}
+                  src={placeholder}
+                  alt=""
+                  draggable={false}
+                  style={natural}
+                  className={`h-auto object-contain ${placeholder === chatCopy ? "" : "blur-xl"}`}
+                />
+              </div>
+            ) : (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                key={`p:${item.url}`}
+                src={placeholder}
+                alt=""
+                aria-hidden
+                draggable={false}
+                className={`pointer-events-none absolute inset-0 size-full object-contain py-2 ${placeholder === chatCopy ? "" : "blur-xl"}`}
+              />
+            )
+          )}
           {broken === item.url ? (
             <div className="rounded-xl bg-white/10 px-5 py-4 text-sm text-white/80">{t(item.kind === "image" ? inbox.photoCouldntLoad : inbox.videoCouldntLoad)}</div>
           ) : item.kind === "image" ? (
@@ -345,8 +397,13 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
               src={item.url}
               alt={item.name ?? t(inbox.photoAlt)}
               draggable={false}
+              ref={(img) => {
+                // Already in the cache: load events may have fired before React listened.
+                if (img?.complete && img.naturalWidth) setLoaded(item.url);
+              }}
+              onLoad={() => setLoaded(item.url)}
               onError={() => setBroken(item.url)}
-              className={`max-h-full max-w-full rounded-md object-contain shadow-2xl ${zoom.s > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"}`}
+              className={`relative max-h-full max-w-full rounded-md object-contain shadow-2xl ${zoom.s > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"}`}
               style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`, transition: gesture.current ? "none" : "transform 160ms ease-out" }}
             />
           ) : (
@@ -360,10 +417,12 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
               autoPlay
               playsInline
               preload="metadata"
+              onLoadedData={() => setLoaded(item.url)}
               onError={() => setBroken(item.url)}
               onPointerDown={(e) => e.stopPropagation()}
               onPointerUp={(e) => e.stopPropagation()}
-              className="max-h-full max-w-full rounded-md bg-black object-contain shadow-2xl"
+              // See-through until the first frame, so the preview behind it shows instead of a black box.
+              className={`relative max-h-full max-w-full rounded-md object-contain shadow-2xl ${ready || !placeholder ? "bg-black" : ""}`}
             />
           )}
         </div>
@@ -394,7 +453,7 @@ function Viewer({ items, index, onIndex, onClose }: { items: MediaItem[]; index:
 }
 
 /** The chat's photos and videos in order, for the viewer. */
-export function useMediaItems<M extends { at: number; direction: string; text?: string; attachments?: { kind: string; url?: string; name?: string; label?: string; size?: number }[] }>(
+export function useMediaItems<M extends { at: number; direction: string; text?: string; attachments?: { kind: string; url?: string; name?: string; label?: string; size?: number; preview?: string; width?: number; height?: number }[] }>(
   messages: M[] | undefined,
   senderOf: (m: M) => string,
 ): MediaItem[] {
@@ -404,7 +463,7 @@ export function useMediaItems<M extends { at: number; direction: string; text?: 
       for (const a of m.attachments ?? []) {
         if (!a.url || !a.url.startsWith("/")) continue;
         if (a.kind !== "image" && a.kind !== "video") continue;
-        out.push({ url: a.url, kind: a.kind, gif: a.kind === "video" && a.label === "GIF", name: a.name, caption: m.text || undefined, sender: senderOf(m), at: m.at });
+        out.push({ url: a.url, kind: a.kind, gif: a.kind === "video" && a.label === "GIF", name: a.name, preview: a.preview, width: a.width, height: a.height, caption: m.text || undefined, sender: senderOf(m), at: m.at });
       }
     }
     return out;

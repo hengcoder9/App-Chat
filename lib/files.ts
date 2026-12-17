@@ -48,7 +48,9 @@ function diskPath(key: string) {
 
 export async function putFile(key: string, data: Buffer | Uint8Array, mime: string): Promise<void> {
   if (blob()) {
-    await put(key, Buffer.from(data), { access: "private", contentType: mime, addRandomSuffix: false, allowOverwrite: true });
+    // No copy when it already is a Buffer (a fresh download can be 50 MB, and it's still being served from memory).
+    const body = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    await put(key, body, { access: "private", contentType: mime, addRandomSuffix: false, allowOverwrite: true });
     return;
   }
   const p = diskPath(key);
@@ -174,7 +176,7 @@ export async function serveStored(req: Request, key: string, mime: string, name:
         // A range past the end: say how big the file is, as a 416 should (players then ask again).
         const size = await head(key).then((h) => h.size).catch(() => null);
         if (size === null) return new Response("Not found", { status: 404 });
-        return new Response(null, { status: 416, headers: { ...headers, "content-range": `bytes */${size}` } });
+        return new Response(null, { status: 416, headers: { ...headers, "cache-control": "no-store", "content-range": `bytes */${size}` } });
       }
       // Temporary store trouble is not "not found": players and browsers retry a 5xx.
       console.error("[files] couldn't read", key, (e as Error).message);
@@ -199,7 +201,7 @@ export async function serveStored(req: Request, key: string, mime: string, name:
   try {
     const size = (await handle.stat()).size;
     const r = parseRange(range, size);
-    if (r === "bad") return new Response(null, { status: 416, headers: { ...headers, "content-range": `bytes */${size}` } });
+    if (r === "bad") return new Response(null, { status: 416, headers: { ...headers, "cache-control": "no-store", "content-range": `bytes */${size}` } });
     const start = r?.start ?? 0;
     const end = r?.end ?? size - 1;
     const length = Math.max(0, end - start + 1);
@@ -211,6 +213,39 @@ export async function serveStored(req: Request, key: string, mime: string, name:
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * Serves a file that is already in memory (a fresh Telegram download) exactly as serveStored would serve it
+ * once stored, Range included, so the first viewer needn't wait for the upload to storage.
+ */
+export function serveBuffer(req: Request, data: Buffer, mime: string, name: string, extra: Record<string, string> = {}): Response {
+  const headers: Record<string, string> = { ...fileHeaders(mime, name), "accept-ranges": "bytes", ...extra };
+  const size = data.length;
+  const r = parseRange(req.headers.get("range"), size);
+  if (r === "bad") return new Response(null, { status: 416, headers: { ...headers, "cache-control": "no-store", "content-range": `bytes */${size}` } });
+  const start = r?.start ?? 0;
+  const end = r?.end ?? size - 1;
+  headers["content-length"] = String(end - start + 1);
+  if (r) headers["content-range"] = `bytes ${start}-${end}/${size}`;
+  return new Response(streamOf(data, start, end + 1), { status: r ? 206 : 200, headers });
+}
+
+/**
+ * Bytes start..end of a buffer as a stream of views, not copies: a Uint8Array body would be copied whole by
+ * Response, and the same 50 MB buffer may be serving several requests at once (and being uploaded).
+ */
+function streamOf(data: Buffer, start: number, end: number): ReadableStream<Uint8Array> {
+  const CHUNK = 256 * 1024;
+  let at = start;
+  return new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (at >= end) return c.close();
+      const next = Math.min(end, at + CHUNK);
+      c.enqueue(data.subarray(at, next));
+      at = next;
+    },
+  });
 }
 
 // Types a browser may show inline. Anything else (HTML, SVG, scripts…) is served as a download,

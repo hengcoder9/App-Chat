@@ -861,6 +861,64 @@ function durationOf(msg: Api.Message): number | undefined {
   return undefined;
 }
 
+/** Longest data URL kept as a preview: it's stored with every message, so only Telegram's tiny ones. */
+const PREVIEW_MAX = 4096;
+
+/**
+ * Telegram's inline thumbnail of a photo or video as a data URL: the "stripped" one (type "i", a JPEG without
+ * its standard header, ~0.5 KB) or else a small cached one. It comes with the message, so it costs no download.
+ */
+function previewOf(sizes: Api.TypePhotoSize[] | undefined): string | undefined {
+  const s =
+    sizes?.find((x): x is Api.PhotoStrippedSize => x instanceof Api.PhotoStrippedSize) ??
+    sizes?.find((x): x is Api.PhotoCachedSize => x instanceof Api.PhotoCachedSize);
+  if (!s?.bytes?.length) return undefined;
+  const jpg = s instanceof Api.PhotoStrippedSize ? utils.strippedPhotoToJpg(Buffer.from(s.bytes)) : Buffer.from(s.bytes);
+  // Not a JPEG (an unknown stripped format, a WebP thumb): browsers would show a broken image.
+  if (jpg[0] !== 0xff || jpg[1] !== 0xd8) return undefined;
+  const url = `data:image/jpeg;base64,${jpg.toString("base64")}`;
+  return url.length <= PREVIEW_MAX ? url : undefined;
+}
+
+/** A photo's real sizes (no stripped/path ones), with their pixel dimensions. */
+const photoSizes = (photo: Api.Photo) =>
+  photo.sizes.filter((s): s is Api.PhotoSize | Api.PhotoSizeProgressive => (s instanceof Api.PhotoSize || s instanceof Api.PhotoSizeProgressive) && s.w > 0 && s.h > 0);
+
+const largest = <T extends { w: number; h: number }>(list: T[]) => list.reduce<T | undefined>((m, s) => (!m || s.w * s.h > m.w * m.h ? s : m), undefined);
+
+/** Preview and box size of a photo or video, for the chat to show before the file loads (only the keys that are known). */
+function visualOf(msg: Api.Message): Pick<Attachment, "width" | "height" | "preview"> {
+  let dims: { w: number; h: number } | undefined;
+  let preview: string | undefined;
+  if (msg.photo instanceof Api.Photo) {
+    dims = largest(photoSizes(msg.photo));
+    preview = previewOf(msg.photo.sizes);
+  } else if (msg.document instanceof Api.Document) {
+    dims = msg.document.attributes.find(
+      (a): a is Api.DocumentAttributeVideo | Api.DocumentAttributeImageSize => a instanceof Api.DocumentAttributeVideo || a instanceof Api.DocumentAttributeImageSize,
+    );
+    preview = previewOf(msg.document.thumbs);
+  }
+  return {
+    ...(dims && dims.w > 0 && dims.h > 0 ? { width: dims.w, height: dims.h } : {}),
+    ...(preview ? { preview } : {}),
+  };
+}
+
+/** Longest side of the photo the chat shows (Telegram's "x" size is 800 px); the viewer gets the original. */
+const CHAT_PHOTO_PX = 1000;
+
+/**
+ * The size type ("x", "m"…) to download for a photo in the chat, or null when the original is already
+ * about that small (then the chat uses the original, so viewing it full screen needs no second file).
+ */
+function chatPhotoType(photo: Api.Photo): string | null {
+  const sizes = photoSizes(photo);
+  const big = largest(sizes);
+  const pick = largest(sizes.filter((s) => Math.max(s.w, s.h) <= CHAT_PHOTO_PX));
+  return pick && big && pick !== big ? pick.type : null;
+}
+
 function attachmentsOf(acct: string, msg: Api.Message, peerId: string): Attachment[] {
   const a: Attachment[] = [];
   const url = telegramMediaUrl(acct, peerId, msg.id);
@@ -872,11 +930,11 @@ function attachmentsOf(acct: string, msg: Api.Message, peerId: string): Attachme
     size: f?.size != null ? Number(f.size) || undefined : undefined,
     duration: durationOf(msg),
   };
-  if (msg.photo) a.push({ kind: "image", url, label: "📷 Photo" });
+  if (msg.photo) a.push({ kind: "image", url, label: "📷 Photo", ...visualOf(msg) });
   else if (msg.sticker) a.push({ kind: "sticker", label: `${(msg.file?.emoji as string | undefined) ?? ""} Sticker`.trim() });
   else if (msg.voice) a.push({ ...meta, kind: "audio", voice: true, label: "🎤 Voice message" });
-  else if (msg.gif) a.push({ ...meta, kind: "video", label: "GIF" });
-  else if (msg.video) a.push({ ...meta, kind: "video", label: `🎬 ${meta.name ?? "Video"}` });
+  else if (msg.gif) a.push({ ...meta, kind: "video", label: "GIF", ...visualOf(msg) });
+  else if (msg.video) a.push({ ...meta, kind: "video", label: `🎬 ${meta.name ?? "Video"}`, ...visualOf(msg) });
   else if (msg.audio) a.push({ ...meta, kind: "audio", label: `🎵 ${meta.name ?? "Audio"}` });
   else if (msg.document) a.push({ ...meta, kind: "file", label: `📎 ${meta.name ?? "File"}` });
   else if (msg.geo && msg.geo instanceof Api.GeoPoint) a.push({ kind: "location", label: "📍 Location", url: `https://maps.google.com/?q=${msg.geo.lat},${msg.geo.long}` });
@@ -1647,21 +1705,37 @@ export async function sendTelegramUserFile(acct: string, peerId: string, f: Outg
  * A message's photo, video, voice, audio or file (up to 50 MB), or null if it has none.
  * Throws TelegramBusyError when another instance holds the account for more than ~20 s.
  * Worst case ≈ DESTROY_MS + 20 s wait + CONNECT_MS + 95 s + DESTROY_MS ≈ 150 s, plus storing the file.
+ * `size: "chat"`: for a photo, a medium size (~800 px) instead of the original; `full` says which one came back.
+ * Other files ignore it. If a sync already holds this account's connection in this instance, this joins it
+ * (withTelegram shares one client per instance) instead of waiting for the lease.
  */
-export async function downloadMessageMedia(acct: string, peerId: string, id: number): Promise<{ data: Buffer; mime: string; name: string } | null | "too-large"> {
+export async function downloadMessageMedia(
+  acct: string,
+  peerId: string,
+  id: number,
+  size?: "chat",
+): Promise<{ data: Buffer; mime: string; name: string; full: boolean } | null | "too-large"> {
   return withTelegram(
     acct,
     async (client) => {
       const [msg] = await client.getMessages(await resolvePeer(client, acct, peerId), { ids: [id] });
       if (!msg?.media || msg.sticker) return null;
       if (!msg.photo && !msg.document) return null;
+      const thumb = size === "chat" && msg.photo instanceof Api.Photo ? chatPhotoType(msg.photo) : null;
+      if (thumb) {
+        // GramJS picks a photo size by its type string at runtime (getThumb in telegram/client/downloads.js);
+        // its typings only list an index or a PhotoSize, and a PhotoSizeProgressive object isn't matched.
+        const data = await client.downloadMedia(msg, { thumb: thumb as unknown as number });
+        if (Buffer.isBuffer(data) && data.length) return { data, mime: "image/jpeg", name: `photo-${id}.jpg`, full: false };
+        // Size not found after all: fall through to the original.
+      }
       if (msg.file?.size != null && Number(msg.file.size) > MAX_UPLOAD_BYTES) return "too-large";
       const data = await client.downloadMedia(msg, {});
       if (!Buffer.isBuffer(data) || !data.length) return null;
-      if (msg.photo) return { data, mime: "image/jpeg", name: `photo-${id}.jpg` };
+      if (msg.photo) return { data, mime: "image/jpeg", name: `photo-${id}.jpg`, full: true };
       const mime = msg.file?.mimeType || "application/octet-stream";
       const ext = mime.split("/")[1]?.split(";")[0]?.replace(/[^a-z0-9]/g, "") || "bin";
-      return { data, mime, name: (msg.file?.name as string | undefined) || `${msg.voice ? "voice" : "file"}-${id}.${ext}` };
+      return { data, mime, name: (msg.file?.name as string | undefined) || `${msg.voice ? "voice" : "file"}-${id}.${ext}`, full: true };
     },
     { waitMs: 20_000, timeoutMs: 95_000, what: "Downloading from Telegram" },
   );

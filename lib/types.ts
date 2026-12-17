@@ -13,6 +13,11 @@ export interface Attachment {
   duration?: number;
   /** Recorded voice message. */
   voice?: boolean;
+  /** Photo/video size in pixels, when known: the chat reserves the box before the file loads. */
+  width?: number;
+  height?: number;
+  /** A tiny blurry copy ("data:image/jpeg;base64,…", ~1–2 KB) shown until the real photo or video loads. */
+  preview?: string;
 }
 
 export interface Message {
