@@ -18,7 +18,7 @@ export function LanguageSwitch({ full = false, className = "" }: { /** Stretch t
             aria-checked={on}
             lang={l}
             onClick={() => !on && setLang(l)}
-            className={`min-h-11 min-w-[6rem] flex-1 rounded-lg px-4 text-[15px] font-medium transition ${on ? "bg-white text-ink shadow-sm ring-1 ring-line" : "text-muted hover:text-ink"}`}
+            className={`min-h-11 min-w-[6rem] flex-1 rounded-lg px-4 text-[15px] font-medium transition ${on ? "bg-surface text-ink shadow-sm ring-1 ring-line" : "text-muted hover:text-ink"}`}
           >
             {LANG_NAMES[l]}
           </button>

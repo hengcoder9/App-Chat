@@ -8,7 +8,7 @@ export function UserAvatar({ name, src, className = "size-10 text-sm" }: { name:
     // eslint-disable-next-line @next/next/no-img-element
     return <img src={src} alt="" className={`${className} shrink-0 rounded-full object-cover`} />;
   }
-  return <span className={`${className} grid shrink-0 place-items-center rounded-full bg-ink font-semibold text-white`}>{initialsOf(name)}</span>;
+  return <span className={`${className} grid shrink-0 place-items-center rounded-full bg-ink font-semibold text-on-ink`}>{initialsOf(name)}</span>;
 }
 
 /** Center-crops an image to a square and re-encodes it as a 256×256 JPEG data URL (drops EXIF/location data too). */

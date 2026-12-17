@@ -179,7 +179,7 @@ function Payments({ list, loading, onChanged }: { list: AdminPayment[]; loading:
                 <Details p={p} />
                 {(p.status === "pending" || p.status === "expired" || (p.status === "paid" && !p.appliedAt)) && Date.now() - p.createdAt < 86_400_000 && (
                   <span className="order-5 @3xl:col-span-5 @3xl:-mt-1">
-                    <button type="button" className={`inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-line bg-white px-3 text-xs font-medium text-ink transition hover:bg-paper disabled:opacity-50 sm:min-h-8 ${ring}`} disabled={checking === p.id} onClick={() => void check(p)}>
+                    <button type="button" className={`inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-xs font-medium text-ink transition hover:bg-paper disabled:opacity-50 sm:min-h-8 ${ring}`} disabled={checking === p.id} onClick={() => void check(p)}>
                       <Icon d={paths.refresh} className={`size-3.5 ${checking === p.id ? "animate-spin" : ""}`} />
                       {checking === p.id ? t(A.checking) : t(A.checkWithAnajak)}
                     </button>
@@ -209,9 +209,9 @@ function Details({ p }: { p: AdminPayment }) {
   if (p.error) bits.push(p.error);
   if (!bits.length && !p.review) return null;
   return (
-    <p className={`order-4 text-xs break-words @3xl:col-span-5 @3xl:-mt-1 ${p.status === "underpaid" || p.status === "failed" ? "text-rose-700" : "text-muted"}`}>
+    <p className={`order-4 text-xs break-words @3xl:col-span-5 @3xl:-mt-1 ${p.status === "underpaid" || p.status === "failed" ? "text-rose-700 dark:text-rose-300" : "text-muted"}`}>
       {bits.join(" · ")}
-      {p.review && <b className={`block font-medium text-amber-800 ${bits.length ? "mt-0.5" : ""}`}>{t(A.needsALookReview, { review: p.review })}</b>}
+      {p.review && <b className={`block font-medium text-amber-800 dark:text-amber-300 ${bits.length ? "mt-0.5" : ""}`}>{t(A.needsALookReview, { review: p.review })}</b>}
     </p>
   );
 }
@@ -248,9 +248,9 @@ export function BillingSetupNote({ setup, compact }: { setup: BillingSetup; comp
   const ok = setup.configured;
   if (ok && compact) return null;
   return (
-    <section className={`rounded-2xl border px-4 py-3.5 text-sm ${ok ? "border-line bg-white" : "border-amber-200 bg-amber-50 text-amber-950"}`} aria-label={t(A.paymentsSetupAria)}>
+    <section className={`rounded-2xl border px-4 py-3.5 text-sm ${ok ? "border-line bg-surface" : "border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100"}`} aria-label={t(A.paymentsSetupAria)}>
       <div className="flex items-start gap-3">
-        <span className={`grid size-9 shrink-0 place-items-center rounded-xl ${ok ? "bg-emerald-50 text-emerald-700" : "bg-amber-100 text-amber-800"}`}>
+        <span className={`grid size-9 shrink-0 place-items-center rounded-xl ${ok ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" : "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"}`}>
           <Icon d={paths.card} className="size-[18px]" />
         </span>
         <div className="min-w-0 flex-1">
@@ -260,7 +260,7 @@ export function BillingSetupNote({ setup, compact }: { setup: BillingSetup; comp
               {t(A.setupAdd)} {setup.missing.map((m, i) => (
                 <span key={m}>
                   {i > 0 && (i === setup.missing.length - 1 ? t(A.listAnd) : t(A.listComma))}
-                  <code className="rounded bg-white/70 px-1 text-[12px] ring-1 ring-amber-200">{m}</code>
+                  <code className="rounded bg-white/70 px-1 text-[12px] ring-1 ring-amber-200 dark:bg-black/20 dark:ring-amber-500/30">{m}</code>
                 </span>
               ))}{" "}
               {t(A.setupIn)} <a href="/admin?section=billing" className="font-medium underline underline-offset-2">{t(A.setupLink)}</a> {t(A.setupAfter)}
@@ -273,7 +273,7 @@ export function BillingSetupNote({ setup, compact }: { setup: BillingSetup; comp
           </p>
           <div className="mt-1.5 flex items-center gap-2">
             <code className="min-w-0 flex-1 truncate rounded-lg bg-paper px-2.5 py-1.5 text-[12px] text-ink ring-1 ring-line">{setup.webhookUrl}</code>
-            <button type="button" onClick={copy} className={`inline-flex min-h-11 shrink-0 items-center rounded-xl border border-line bg-white px-3 text-xs font-medium text-ink hover:bg-paper sm:min-h-9 ${ring}`}>
+            <button type="button" onClick={copy} className={`inline-flex min-h-11 shrink-0 items-center rounded-xl border border-line bg-surface px-3 text-xs font-medium text-ink hover:bg-paper sm:min-h-9 ${ring}`}>
               {copied ? t(common.copied) : t(common.copy)}
             </button>
           </div>

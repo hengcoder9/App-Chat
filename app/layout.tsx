@@ -2,6 +2,8 @@ import type { Metadata, Viewport } from "next";
 import { Hanuman, Inter, Kantumruy_Pro, Koh_Santepheap, Noto_Sans_Khmer } from "next/font/google";
 import { NoZoom } from "@/components/NoZoom";
 import { KHMER_FONT_KEY } from "@/components/khmer-fonts";
+import { THEME_SCRIPT } from "@/components/theme";
+import { ThemeSync } from "@/components/ThemeSync";
 import { LanguageProvider } from "@/components/LanguageProvider";
 import { getLang } from "@/lib/i18n/server-lang";
 import { tr } from "@/lib/i18n";
@@ -48,9 +50,12 @@ export default async function RootLayout({ children }: { children: React.ReactNo
     <html lang={lang} className={`${fontVars}${lang === "km" ? " lang-km" : ""}`} suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: applySavedFont }} />
+        {/* Light or dark mode before the page is drawn (components/theme.ts). */}
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
       </head>
       <body className="font-sans antialiased">
         <NoZoom />
+        <ThemeSync />
         <LanguageProvider initialLang={lang}>{children}</LanguageProvider>
       </body>
     </html>

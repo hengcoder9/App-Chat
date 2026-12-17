@@ -43,7 +43,7 @@ export function SideRail({
   const own = useUnread(!unread);
   const counts = unread ?? own;
   return (
-    <nav className="sticky top-0 hidden h-dvh w-20 shrink-0 flex-col items-center gap-1 border-r border-line bg-white py-4 sm:flex">
+    <nav className="sticky top-0 hidden h-dvh w-20 shrink-0 flex-col items-center gap-1 border-r border-line bg-surface py-4 sm:flex">
       <a href="/" aria-label="Chating" className="mb-3">
         <Logo className="size-10 shrink-0" />
       </a>
@@ -118,10 +118,10 @@ function Item({ label, short, tone = "plain", active, badge, dot, href, onClick,
       {active && <span aria-hidden className="absolute top-1/2 -left-2 h-7 w-[3px] -translate-y-1/2 rounded-r-full bg-current" />}
       <span className="relative grid size-6 place-items-center transition-transform group-active:scale-95">
         {children}
-        {dot && <span className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-2 ring-white" />}
+        {dot && <span className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-2 ring-surface" />}
       </span>
       {/* Unread count in the tile's corner, clear of the icon. */}
-      {!!badge && <span className="absolute top-0.5 right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[9px] leading-none font-bold text-white ring-2 ring-white">{badge > 99 ? "99+" : badge}</span>}
+      {!!badge && <span className="absolute top-0.5 right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[9px] leading-none font-bold text-white ring-2 ring-surface">{badge > 99 ? "99+" : badge}</span>}
       {/* In Khmer, leading-none with truncate would clip vowels above and below the line. */}
       <span className="max-w-full truncate in-[.lang-km]:py-px in-[.lang-km]:leading-[1.5]">{short}</span>
     </>

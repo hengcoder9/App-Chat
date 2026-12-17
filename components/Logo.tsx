@@ -17,6 +17,7 @@ export function Logo({ className = "size-10" }: { className?: string }) {
         </linearGradient>
       </defs>
       <rect width="64" height="64" rx="15" fill="#0f1419" />
+      <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" fill="none" strokeWidth="1.5" className="stroke-transparent dark:stroke-white/15" />
       <rect x="23" y="11" width="30" height="23" rx="9" fill={`url(#${id})`} />
       <g fill="#0f1419" stroke="#0f1419" strokeWidth="5" strokeLinejoin="round">
         <rect x="11" y="23" width="33" height="24" rx="9" />

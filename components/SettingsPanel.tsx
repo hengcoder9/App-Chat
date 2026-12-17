@@ -8,6 +8,7 @@ import { Icon, PlatformIcon, paths, platformBg } from "./icons";
 import { UserAvatar, toAvatarDataUrl } from "./UserAvatar";
 import { KHMER_FONTS, currentKhmerFont, setKhmerFont, type KhmerFontId } from "./khmer-fonts";
 import { PhoneTabBar } from "./PhoneTabBar";
+import { setThemeChoice, themeChoice, type ThemeChoice } from "./theme";
 import { PlanSettingsCard } from "./Plans";
 import { LanguageSwitch } from "./LanguageSwitch";
 import { useT } from "./LanguageProvider";
@@ -40,8 +41,8 @@ export function SettingsPanel({
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/30" onClick={onClose}>
-      <div className="scroll-thin h-full w-full max-w-md overflow-y-auto bg-white shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="sticky top-0 flex items-center justify-between border-b border-line bg-white px-5 py-4">
+      <div className="scroll-thin h-full w-full max-w-md overflow-y-auto bg-surface shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="sticky top-0 flex items-center justify-between border-b border-line bg-surface px-5 py-4">
           <h2 className="truncate text-lg font-semibold">{t(settings.title)}</h2>
           <div className="flex shrink-0 items-center gap-1">
             <button onClick={onRefresh} className="rounded-lg px-2 py-1 text-xs text-muted hover:bg-paper">{t(common.refresh)}</button>
@@ -60,6 +61,7 @@ export function SettingsPanel({
             onUserChange={onUserChange}
           />
           <LanguageCard />
+          <AppearanceCard />
           {access && access.role === "member" && onPlans && <PlanSettingsCard access={access} onPlans={onPlans} />}
           <TelegramAccountCard s={status?.telegramUser} isAdmin={user.role === "admin"} userId={user.id} locked={locked} onPlans={onPlans} onChanged={onRefresh} />
           <FacebookCard s={status?.messenger} isAdmin={user.role === "admin"} userId={user.id} locked={locked} onPlans={onPlans} flash={flash} webhook={`${origin}/api/webhooks/messenger`} onChanged={onRefresh} />
@@ -96,6 +98,39 @@ function LanguageCard() {
   );
 }
 
+/** Light, dark, or the same as the device (components/theme.ts), on this device. */
+function AppearanceCard() {
+  const t = useT();
+  const [choice, setChoice] = useState<ThemeChoice>(() => (typeof window === "undefined" ? "system" : themeChoice()));
+  const options: { id: ThemeChoice; label: string; swatch: string }[] = [
+    { id: "light", label: t(settings.themeLight), swatch: "bg-white border-gray-300" },
+    { id: "dark", label: t(settings.themeDark), swatch: "bg-[#161b22] border-gray-600" },
+    { id: "system", label: t(settings.themeSystem), swatch: "bg-[linear-gradient(135deg,#ffffff_50%,#161b22_50%)] border-gray-400" },
+  ];
+  return (
+    <section className="rounded-2xl border border-line p-4">
+      <h3 className="font-semibold">{t(settings.appearance)}</h3>
+      <p className="mt-1 text-sm text-muted">{t(settings.appearanceHint)}</p>
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        {options.map((o) => (
+          <button
+            key={o.id}
+            onClick={() => {
+              setThemeChoice(o.id);
+              setChoice(o.id);
+            }}
+            aria-pressed={choice === o.id}
+            className={`flex flex-col items-center gap-1.5 rounded-xl border px-2 py-2.5 text-xs font-medium transition ${choice === o.id ? "border-messenger bg-messenger/5 ring-1 ring-messenger/30 dark:bg-messenger/15" : "border-line hover:bg-paper"}`}
+          >
+            <span className={`size-7 rounded-full border ${o.swatch}`} />
+            {o.label}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 /** Which font Khmer text uses, on this device. Each choice previews in its own font. */
 function KhmerFontPicker() {
   const t = useT();
@@ -113,7 +148,7 @@ function KhmerFontPicker() {
               setKhmerFont(f.id);
               setFont(f.id);
             }}
-            className={`rounded-xl border px-3 py-2 text-left transition ${font === f.id ? "border-messenger bg-messenger/5 ring-1 ring-messenger/30" : "border-line hover:bg-paper"}`}
+            className={`rounded-xl border px-3 py-2 text-left transition ${font === f.id ? "border-messenger bg-messenger/5 ring-1 ring-messenger/30 dark:bg-messenger/15" : "border-line hover:bg-paper"}`}
           >
             <span className="block text-lg leading-snug" style={{ fontFamily: `var(${varOf[f.id]}), var(--font-inter)` }}>
               សួស្តី អរគុណ
@@ -130,7 +165,7 @@ function KhmerFontPicker() {
 function PlatformCard({ platform, title, s, steps, webhook, note }: { platform: Platform; title: string; s?: PlatformStatus; steps: React.ReactNode[]; webhook: string; note?: string }) {
   const t = useT();
   const state = !s ? "…" : t(s.connected ? settings.connected : s.configured ? settings.statusError : settings.notConnected);
-  const color = !s ? "bg-gray-100 text-muted" : s.connected ? "bg-emerald-50 text-emerald-700" : s.configured ? "bg-rose-50 text-rose-700" : "bg-gray-100 text-muted";
+  const color = !s ? "bg-gray-100 text-muted dark:bg-white/10" : s.connected ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" : s.configured ? "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300" : "bg-gray-100 text-muted dark:bg-white/10";
   return (
     <section className="rounded-2xl border border-line p-4">
       <div className="flex items-center gap-3">
@@ -143,7 +178,7 @@ function PlatformCard({ platform, title, s, steps, webhook, note }: { platform: 
         </div>
         <span className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium ${color}`}>{state}</span>
       </div>
-      {s?.error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{s.error}</p>}
+      {s?.error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">{s.error}</p>}
       {!s?.connected && (
         <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-sm text-ink/80 [&_code]:rounded [&_code]:bg-paper [&_code]:px-1 [&_code]:text-[12px]">
           {steps.map((st, i) => <li key={i}>{st}</li>)}
@@ -176,7 +211,7 @@ function AccountCard({ user, telegramConnected, onUserChange }: { user: SessionU
         <button onClick={() => void signOut()} className="shrink-0 whitespace-nowrap rounded-lg border border-line px-3 py-1.5 text-xs font-medium hover:bg-paper">{t(common.signOut)}</button>
       </div>
       {user.bio && mode !== "profile" && <p className="mt-3 text-sm whitespace-pre-line text-ink/80">{user.bio}</p>}
-      {msg && <p role="status" className={`mt-3 rounded-lg px-3 py-2 text-xs ${msg.ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>{msg.text}</p>}
+      {msg && <p role="status" className={`mt-3 rounded-lg px-3 py-2 text-xs ${msg.ok ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" : "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"}`}>{msg.text}</p>}
       {mode === "profile" && (
         <ProfileForm
           user={user}
@@ -297,7 +332,7 @@ function ProfileForm({ user, canUseTelegram, onCancel, onSaved }: { user: Sessio
             {t(busy === "photo" ? common.loading : preview ? settings.changePhoto : settings.uploadPhoto)}
           </button>
           {preview && (
-            <button type="button" disabled={!!busy} onClick={() => setAvatar(null)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50">{t(settings.removePhoto)}</button>
+            <button type="button" disabled={!!busy} onClick={() => setAvatar(null)} className="rounded-lg px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:text-rose-400 dark:hover:bg-rose-500/15">{t(settings.removePhoto)}</button>
           )}
         </div>
       </div>
@@ -328,9 +363,9 @@ function ProfileForm({ user, canUseTelegram, onCancel, onSaved }: { user: Sessio
         <textarea id="pf-bio" className={`${input} resize-none`} rows={3} value={bio} onChange={(e) => setBio(e.target.value)} maxLength={300} placeholder={t(settings.aboutPlaceholder)} />
       </div>
 
-      {msg && <p role="status" className={`rounded-lg px-3 py-2 text-xs ${msg.ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>{msg.text}</p>}
+      {msg && <p role="status" className={`rounded-lg px-3 py-2 text-xs ${msg.ok ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" : "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"}`}>{msg.text}</p>}
       <div className="flex gap-2">
-        <button disabled={!!busy} className="rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">{t(busy === "save" ? common.saving : common.save)}</button>
+        <button disabled={!!busy} className="rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-on-ink disabled:opacity-50">{t(busy === "save" ? common.saving : common.save)}</button>
         <button type="button" onClick={onCancel} className="rounded-lg px-3 py-1.5 text-xs text-muted hover:bg-paper">{t(common.cancel)}</button>
       </div>
     </form>
@@ -366,7 +401,7 @@ function PasswordForm({ onCancel, onDone }: { onCancel: () => void; onDone: (m: 
       <input className={input} type="password" placeholder={t(settings.currentPassword)} value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" required />
       <input className={input} type="password" placeholder={t(settings.newPassword)} value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" minLength={8} required />
       <div className="flex gap-2">
-        <button disabled={busy} className="rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">{t(busy ? common.saving : settings.savePassword)}</button>
+        <button disabled={busy} className="rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-on-ink disabled:opacity-50">{t(busy ? common.saving : settings.savePassword)}</button>
         <button type="button" onClick={onCancel} className="rounded-lg px-3 py-1.5 text-xs text-muted hover:bg-paper">{t(common.cancel)}</button>
       </div>
     </form>

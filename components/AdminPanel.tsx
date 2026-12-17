@@ -77,19 +77,19 @@ export default function AdminPanel({ me }: { me: SessionUser }) {
 
   return (
     <div className="min-h-dvh">
-      <header className="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur md:static md:bg-white">
+      <header className="sticky top-0 z-20 border-b border-line bg-surface/90 backdrop-blur md:static md:bg-surface">
         <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 pt-3 pb-3 sm:px-6 md:py-5">
           <Link href="/" className={`-ml-2.5 grid size-11 shrink-0 place-items-center rounded-xl text-muted hover:bg-paper sm:hidden ${ring}`} aria-label={t(A.backToInbox)}>
             <Icon d={paths.back} />
           </Link>
-          <span className="hidden size-11 shrink-0 place-items-center rounded-2xl bg-ink text-white sm:grid">
+          <span className="hidden size-11 shrink-0 place-items-center rounded-2xl bg-ink text-on-ink sm:grid">
             <Icon d={paths.shield} className="size-5" />
           </span>
           <div className="min-w-0 flex-1">
             <h1 className="text-lg font-bold tracking-tight sm:text-2xl">{t(A.title)}</h1>
             <p className="hidden truncate text-sm text-muted sm:block">{t(A.subtitle)}</p>
           </div>
-          <div className="hidden min-w-0 items-center gap-2 rounded-full border border-line bg-white py-1 pr-3.5 pl-1 shadow-sm sm:flex" title={me.email}>
+          <div className="hidden min-w-0 items-center gap-2 rounded-full border border-line bg-surface py-1 pr-3.5 pl-1 shadow-sm sm:flex" title={me.email}>
             <UserAvatar name={me.name} src={me.avatarUrl} className="size-8 text-[11px]" />
             <div className="min-w-0 leading-tight">
               <div className="text-[11px] text-muted">{t(A.signedInAs)}</div>
@@ -133,9 +133,9 @@ function SideNav({ items, section }: { items: NavItem[]; section: Section }) {
               <SectionLink
                 to={it.id}
                 current={active}
-                className={`group flex items-center gap-3 rounded-xl px-3 py-2.5 transition ${active ? "bg-white text-ink shadow-sm ring-1 ring-line" : "text-ink/75 hover:bg-white/70 hover:text-ink"} ${ring}`}
+                className={`group flex items-center gap-3 rounded-xl px-3 py-2.5 transition ${active ? "bg-surface text-ink shadow-sm ring-1 ring-line" : "text-ink/75 hover:bg-surface/70 hover:text-ink"} ${ring}`}
               >
-                <span className={`grid size-9 shrink-0 place-items-center rounded-lg transition ${active ? "bg-ink text-white" : "bg-white text-muted ring-1 ring-line group-hover:text-ink"}`}>
+                <span className={`grid size-9 shrink-0 place-items-center rounded-lg transition ${active ? "bg-ink text-on-ink" : "bg-surface text-muted ring-1 ring-line group-hover:text-ink"}`}>
                   <Icon d={it.icon} className="size-[18px]" />
                 </span>
                 <span className="min-w-0 flex-1">
@@ -147,7 +147,7 @@ function SideNav({ items, section }: { items: NavItem[]; section: Section }) {
                         <span className="truncate">{it.meta.text || "\u00a0"}</span>
                       </>
                     ) : (
-                      <span className="block h-3 w-20 animate-pulse rounded bg-gray-200/80" aria-hidden />
+                      <span className="block h-3 w-20 animate-pulse rounded bg-gray-200/80 dark:bg-white/10" aria-hidden />
                     )}
                   </span>
                 </span>
@@ -180,17 +180,17 @@ function PhoneNav({ items, section }: { items: NavItem[]; section: Section }) {
                 to={it.id}
                 current={active}
                 ref={active ? activeRef : undefined}
-                className={`flex min-h-11 items-center gap-2 rounded-full px-4 text-sm font-medium whitespace-nowrap transition ${active ? "bg-ink text-white shadow-sm" : "bg-paper text-ink/80 ring-1 ring-line hover:text-ink"} ${ring}`}
+                className={`flex min-h-11 items-center gap-2 rounded-full px-4 text-sm font-medium whitespace-nowrap transition ${active ? "bg-ink text-on-ink shadow-sm" : "bg-paper text-ink/80 ring-1 ring-line hover:text-ink"} ${ring}`}
               >
                 <Icon d={it.icon} className="size-4" />
                 {it.label}
                 {it.meta?.tone && it.meta.tone !== "ok" && it.meta.tone !== "off" ? (
-                  <span className={`grid h-5 min-w-5 place-items-center rounded-full px-1.5 text-[11px] font-bold ${it.meta.tone === "bad" ? "bg-rose-500 text-white" : "bg-amber-400 text-ink"}`}>
+                  <span className={`grid h-5 min-w-5 place-items-center rounded-full px-1.5 text-[11px] font-bold ${it.meta.tone === "bad" ? "bg-rose-500 text-white" : "bg-amber-400 text-ink dark:text-on-ink"}`}>
                     {chip ?? "!"}
                     <span className="sr-only"> {it.meta.text}</span>
                   </span>
                 ) : chip ? (
-                  <span className={`grid h-5 min-w-5 place-items-center rounded-full px-1.5 text-[11px] font-semibold ${active ? "bg-white/20 text-white" : "bg-white text-muted ring-1 ring-line"}`}>
+                  <span className={`grid h-5 min-w-5 place-items-center rounded-full px-1.5 text-[11px] font-semibold ${active ? "bg-on-ink/20 text-on-ink" : "bg-surface text-muted ring-1 ring-line"}`}>
                     {chip}
                     <span className="sr-only"> {it.meta?.text}</span>
                   </span>

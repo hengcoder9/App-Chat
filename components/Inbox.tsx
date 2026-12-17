@@ -53,7 +53,7 @@ function Avatar({ c, size = "size-11" }: { c: Conversation; size?: string }) {
       ) : (
         <div className={`${size} ${color} grid place-items-center rounded-full text-sm font-semibold text-white`}>{initials(c.title)}</div>
       )}
-      <PlatformBadge platform={c.platform} className="absolute -right-0.5 -bottom-0.5 size-[18px] rounded-full bg-white ring-2 ring-white" />
+      <PlatformBadge platform={c.platform} className="absolute -right-0.5 -bottom-0.5 size-[18px] rounded-full bg-surface ring-2 ring-surface" />
     </div>
   );
 }
@@ -799,13 +799,13 @@ function InboxMain({ user: initialUser, billing, onAccess }: { user: SessionUser
       />
 
       {/* Conversation list */}
-      <aside className={`${active ? "hidden md:flex" : "flex"} w-full shrink-0 flex-col border-r border-line bg-white md:w-[340px]`}>
+      <aside className={`${active ? "hidden md:flex" : "flex"} w-full shrink-0 flex-col border-r border-line bg-surface md:w-[340px]`}>
         <div className="px-4 pt-4 pb-3">
           <div className="flex items-center justify-between">
             <h1 className="text-xl font-bold tracking-tight">{t(inbox.chats)}</h1>
             <div className="flex items-center gap-2">
-              <span className={`flex items-center gap-1.5 text-xs ${live ? "text-emerald-600" : "text-muted"}`}>
-                <span className={`size-1.5 rounded-full ${live ? "bg-emerald-500" : "bg-gray-300"}`} />
+              <span className={`flex items-center gap-1.5 text-xs ${live ? "text-emerald-600 dark:text-emerald-400" : "text-muted"}`}>
+                <span className={`size-1.5 rounded-full ${live ? "bg-emerald-500" : "bg-gray-300 dark:bg-white/25"}`} />
                 {live ? t(inbox.live) : t(inbox.offline)}
               </span>
             </div>
@@ -819,11 +819,11 @@ function InboxMain({ user: initialUser, billing, onAccess }: { user: SessionUser
               <button
                 key={f}
                 onClick={() => setFilter(f)}
-                className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${filter === f ? "bg-ink text-white" : "bg-paper text-ink/70 hover:bg-line"}`}
+                className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${filter === f ? "bg-ink text-on-ink" : "bg-paper text-ink/70 hover:bg-line"}`}
               >
-                {f !== "all" && <PlatformIcon platform={f} className={`size-3.5 ${filter === f ? "text-white" : platformText(f)}`} />}
+                {f !== "all" && <PlatformIcon platform={f} className={`size-3.5 ${filter === f ? "text-on-ink" : platformText(f)}`} />}
                 {f === "all" ? t(inbox.filterAll) : platformName(f)}
-                {unreadBy[f] > 0 && <span className={`rounded-full px-1.5 text-[10px] ${filter === f ? "bg-white/20" : "bg-white"}`}>{unreadBy[f]}</span>}
+                {unreadBy[f] > 0 && <span className={`rounded-full px-1.5 text-[10px] ${filter === f ? "bg-on-ink/20" : "bg-surface"}`}>{unreadBy[f]}</span>}
               </button>
             ))}
           </div>
@@ -901,7 +901,7 @@ function InboxMain({ user: initialUser, billing, onAccess }: { user: SessionUser
         {isMember && <PlanEndingBanner access={billing.access} onPlans={() => setShowPlans(true)} />}
 
         {noneConnected && (
-          <button onClick={() => setShowSettings(true)} className="mx-3 mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-left text-xs text-amber-900 hover:bg-amber-100">
+          <button onClick={() => setShowSettings(true)} className="mx-3 mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-left text-xs text-amber-900 hover:bg-amber-100 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200 dark:hover:bg-amber-500/15">
             <b>{t(inbox.noAccountsTitle)}</b> {Object.values(conversations).some((c) => c.demo) ? `${t(inbox.sampleChatsNote)} ` : ""}
             {t(inbox.openSettingsBefore)} <u>{t(common.settings)}</u> {t(inbox.openSettingsAfter)}
           </button>
@@ -940,7 +940,7 @@ function InboxMain({ user: initialUser, billing, onAccess }: { user: SessionUser
         </ul>
 
         {/* Phones: the side rail is hidden, so its links live in a bottom bar. */}
-        <nav className="pb-bar flex shrink-0 gap-1 border-t border-line/70 bg-white/85 px-3 pt-2 backdrop-blur-xl backdrop-saturate-150 sm:hidden">
+        <nav className="pb-bar flex shrink-0 gap-1 border-t border-line/70 bg-surface/85 px-3 pt-2 backdrop-blur-xl backdrop-saturate-150 sm:hidden">
           <TabLink label={t(inbox.navChats)} active onClick={() => setFilter("all")} badge={unreadTotal.all}>
             <Icon d={paths.inbox} className="size-6" />
           </TabLink>
@@ -1023,8 +1023,8 @@ function TabLink({ label, href, onClick, active, badge, dot, children }: { label
       {/* The current tab sits on a soft pill. */}
       <span className={`relative grid h-8 w-14 place-items-center rounded-full transition-colors duration-200 ${active ? "bg-messenger/12 text-messenger" : "group-active:bg-paper"}`}>
         {children}
-        {!!badge && <span className="absolute -top-1 right-1 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white ring-2 ring-white">{badge > 99 ? "99+" : badge}</span>}
-        {dot && <span className="absolute top-0 right-3 size-2.5 rounded-full bg-amber-500 ring-2 ring-white" />}
+        {!!badge && <span className="absolute -top-1 right-1 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white ring-2 ring-surface">{badge > 99 ? "99+" : badge}</span>}
+        {dot && <span className="absolute top-0 right-3 size-2.5 rounded-full bg-amber-500 ring-2 ring-surface" />}
       </span>
       <span className={`text-[11px] tracking-tight ${active ? "font-semibold text-ink" : "font-medium"}`}>{label}</span>
     </>
@@ -1129,7 +1129,7 @@ function ChatView({
     <MediaViewerProvider items={media}>
     {/* The whole chat (messages, header and message box) accepts a dropped file. */}
     <div {...dropProps} className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center gap-2.5 border-b border-line bg-white px-2 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
+      <header className="flex items-center gap-2.5 border-b border-line bg-surface px-2 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
         <button onClick={onBack} className="grid size-10 shrink-0 place-items-center rounded-lg text-muted hover:bg-paper md:hidden" aria-label={t(common.back)}>
           <Icon d={paths.back} />
         </button>
@@ -1151,7 +1151,7 @@ function ChatView({
       </header>
 
       <div ref={scroller} className={`scroll-thin relative flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-8 ${dragging ? "bg-messenger/5 ring-2 ring-messenger/40 ring-inset" : ""}`}>
-        {dragging && <div className="pointer-events-none sticky top-2 z-10 mx-auto w-fit rounded-full bg-white px-4 py-1.5 text-sm font-medium text-ink shadow">{t(inbox.dropToAttach)}</div>}
+        {dragging && <div className="pointer-events-none sticky top-2 z-10 mx-auto w-fit rounded-full bg-surface px-4 py-1.5 text-sm font-medium text-ink shadow">{t(inbox.dropToAttach)}</div>}
         {!messages && <div className="py-10 text-center text-sm text-muted">{t(common.loading)}</div>}
         {messages?.map((m, i) => {
           const prev = messages[i - 1];
@@ -1163,13 +1163,13 @@ function ChatView({
             <div key={m.id}>
               {newDay && (
                 <div className="my-4 text-center">
-                  <span className="rounded-full bg-white px-3 py-1 text-[11px] font-medium text-muted shadow-sm">{dayLabel(m.at, lang, t)}</span>
+                  <span className="rounded-full bg-surface px-3 py-1 text-[11px] font-medium text-muted shadow-sm">{dayLabel(m.at, lang, t)}</span>
                 </div>
               )}
               <div className={`animate-pop flex ${out ? "justify-end" : "justify-start"} ${groupedWithNext ? "mb-0.5" : "mb-3"}`}>
                 <div className="max-w-[85%] min-w-0 sm:max-w-[65%]">
                   {m.senderName && !out && (!prev || prev.senderName !== m.senderName || newDay) && <div className="mb-0.5 ml-3 text-[11px] font-medium text-muted">{m.senderName}</div>}
-                  <div className={`rounded-2xl px-3.5 py-2 text-[14.5px] leading-snug shadow-sm ${out ? `${outBubble} rounded-br-md` : "rounded-bl-md bg-white"} ${m.status === "failed" ? "opacity-60" : ""}`}>
+                  <div className={`rounded-2xl px-3.5 py-2 text-[14.5px] leading-snug shadow-sm ${out ? `${outBubble} rounded-br-md` : "rounded-bl-md bg-surface"} ${m.status === "failed" ? "opacity-60" : ""}`}>
                     {m.attachments?.map((a, k) => <AttachmentView key={k} a={a} out={out} />)}
                     {m.text && <MessageText text={m.text} className="font-chat break-words whitespace-pre-wrap" />}
                     <div className={`mt-0.5 flex items-center justify-end gap-1 text-[10.5px] ${out ? "text-white/70" : "text-muted"}`}>
@@ -1179,12 +1179,12 @@ function ChatView({
                     </div>
                   </div>
                   {m.status === "failed" && !isLocal(m) && (
-                    <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-rose-600">
+                    <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-rose-600 dark:text-rose-400">
                       <Icon d={paths.alert} className="size-3.5" /> {m.error ? t(inbox.notSentReason, { error: m.error }) : t(inbox.notSent)}
                     </div>
                   )}
                   {m.status === "failed" && isLocal(m) && (
-                    <div className="mt-1 text-right text-[11px] text-rose-600">
+                    <div className="mt-1 text-right text-[11px] text-rose-600 dark:text-rose-400">
                       <span className="inline-flex items-start gap-1">
                         <Icon d={paths.alert} className="mt-px size-3.5 shrink-0" />
                         <span>{m.error}</span>

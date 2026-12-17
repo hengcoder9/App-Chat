@@ -31,7 +31,7 @@ export function PhoneTabBar({
 }) {
   const t = useT();
   return (
-    <nav className="pb-bar fixed inset-x-0 bottom-0 z-30 flex gap-1 border-t border-line/70 bg-white/85 px-3 pt-2 backdrop-blur-xl backdrop-saturate-150 sm:hidden">
+    <nav className="pb-bar fixed inset-x-0 bottom-0 z-30 flex gap-1 border-t border-line/70 bg-surface/85 px-3 pt-2 backdrop-blur-xl backdrop-saturate-150 sm:hidden">
       {/* In the Settings panel (on top of the inbox), Chats just closes the panel instead of reloading. */}
       <Item label={t(inbox.navChats)} href="/" onClick={onChats} active={active === "chats"}>
         <Icon d={paths.inbox} className="size-6" />

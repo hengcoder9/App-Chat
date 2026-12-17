@@ -48,9 +48,9 @@ export function accessTone(a: Access): AccessTone {
 }
 
 const PILL: Record<AccessTone, string> = {
-  ok: "bg-emerald-50 text-emerald-700 ring-emerald-600/15",
-  warn: "bg-amber-50 text-amber-800 ring-amber-600/20",
-  bad: "bg-rose-50 text-rose-700 ring-rose-600/15",
+  ok: "bg-emerald-50 text-emerald-700 ring-emerald-600/15 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/20",
+  warn: "bg-amber-50 text-amber-800 ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/20",
+  bad: "bg-rose-50 text-rose-700 ring-rose-600/15 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/20",
 };
 const DOT: Record<AccessTone, string> = { ok: "bg-emerald-500", warn: "bg-amber-500", bad: "bg-rose-500" };
 
@@ -80,9 +80,9 @@ export async function fetchBilling(): Promise<BillingInfo | null> {
   }
 }
 
-const ring = "outline-none focus-visible:ring-2 focus-visible:ring-messenger/60 focus-visible:ring-offset-2";
-const btnPrimary = `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-ink px-4 py-2 text-sm font-semibold text-white transition hover:bg-ink/85 active:scale-[0.99] disabled:opacity-40 ${ring}`;
-const btnSecondary = `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-line bg-white px-4 py-2 text-sm font-medium text-ink transition hover:bg-paper disabled:opacity-40 ${ring}`;
+const ring = "outline-none focus-visible:ring-2 focus-visible:ring-messenger/60 focus-visible:ring-offset-2 focus-visible:ring-offset-surface";
+const btnPrimary = `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-ink px-4 py-2 text-sm font-semibold text-on-ink transition hover:bg-ink/85 active:scale-[0.99] disabled:opacity-40 ${ring}`;
+const btnSecondary = `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-ink transition hover:bg-paper disabled:opacity-40 ${ring}`;
 
 /* ---------------- The plans screen ---------------- */
 
@@ -138,7 +138,7 @@ export function PlansScreen({ info, variant, onAccess }: { info: BillingInfo; va
     <div className={`@container mx-auto w-full ${locked ? "max-w-3xl px-4 pt-8 pb-10 sm:px-6 sm:pt-14" : "px-4 py-5 sm:px-6"}`}>
       {locked && (
         <div className="text-center">
-          <span className="mx-auto grid size-14 place-items-center rounded-2xl bg-ink text-white shadow-lg shadow-ink/20">
+          <span className="mx-auto grid size-14 place-items-center rounded-2xl bg-ink text-on-ink shadow-lg shadow-ink/20 dark:shadow-none">
             <Icon d={paths.lock} className="size-7" />
           </span>
           <h1 className="mt-4 text-2xl font-bold tracking-tight text-balance sm:text-3xl">{t(access.trialEnded ? billing.trialEndedTitle : billing.planEndedTitle)}</h1>
@@ -153,14 +153,14 @@ export function PlansScreen({ info, variant, onAccess }: { info: BillingInfo; va
       )}
 
       {!info.setUp && access.kind !== "lifetime" && (
-        <p role="status" className="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-900">
+        <p role="status" className="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
           <Icon d={paths.alert} className="mt-0.5 size-4 shrink-0" />
           {t(billing.notSetUp)}
         </p>
       )}
 
       {access.kind === "lifetime" ? (
-        <p className="mt-6 rounded-2xl bg-white px-4 py-6 text-center text-sm text-muted ring-1 ring-line">{t(billing.lifetimeThanks)}</p>
+        <p className="mt-6 rounded-2xl bg-surface px-4 py-6 text-center text-sm text-muted ring-1 ring-line">{t(billing.lifetimeThanks)}</p>
       ) : (
         <>
           <h2 className="mt-8 mb-3 text-sm font-semibold tracking-wide text-muted uppercase">{t(access.active ? billing.addTime : billing.choosePlan)}</h2>
@@ -223,10 +223,10 @@ function OpenPaymentCard({
     <section
       role="status"
       aria-label={t(billing.yourPayment)}
-      className={`mt-4 flex items-center gap-3 rounded-2xl border p-4 ${problem ? "border-amber-200 bg-amber-50 text-amber-950" : "border-messenger/20 bg-messenger/5"}`}
+      className={`mt-4 flex items-center gap-3 rounded-2xl border p-4 ${problem ? "border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-100" : "border-messenger/20 bg-messenger/5 dark:bg-messenger/10"}`}
     >
       {problem ? (
-        <Icon d={paths.alert} className="size-5 shrink-0 text-amber-700" />
+        <Icon d={paths.alert} className="size-5 shrink-0 text-amber-700 dark:text-amber-400" />
       ) : (
         <span className="size-5 shrink-0 animate-spin rounded-full border-2 border-messenger/20 border-t-messenger" aria-hidden />
       )}
@@ -235,7 +235,7 @@ function OpenPaymentCard({
         <div className="text-muted">
           {problem ? (
             <>
-              {p.status === "underpaid" ? t(billing.underpaid) : (p.error ?? t(billing.couldntComplete))} {t(billing.reference)} <code className="rounded bg-white/70 px-1 text-xs">{p.id}</code>
+              {p.status === "underpaid" ? t(billing.underpaid) : (p.error ?? t(billing.couldntComplete))} {t(billing.reference)} <code className="rounded bg-surface/70 px-1 text-xs">{p.id}</code>
             </>
           ) : (
             t(billing.openPaymentHint, { plan: t(planNameEntry(p.plan)), amount: p.amountUsd })
@@ -243,12 +243,12 @@ function OpenPaymentCard({
         </div>
       </div>
       {reusable && (
-        <button type="button" onClick={() => onShowQr(reusable)} className={`min-h-11 shrink-0 rounded-lg border border-line bg-white px-3 text-xs font-semibold hover:bg-paper ${ring}`}>
+        <button type="button" onClick={() => onShowQr(reusable)} className={`min-h-11 shrink-0 rounded-lg border border-line bg-surface px-3 text-xs font-semibold hover:bg-paper ${ring}`}>
           {t(billing.showQr)}
         </button>
       )}
       {problem && (
-        <button type="button" onClick={onGone} aria-label={t(billing.dismiss)} className={`grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-white ${ring}`}>
+        <button type="button" onClick={onGone} aria-label={t(billing.dismiss)} className={`grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface ${ring}`}>
           <Icon d={paths.close} className="size-4" />
         </button>
       )}
@@ -284,8 +284,8 @@ function StatusCard({ access, className = "" }: { access: Access; className?: st
             : t(billing.choosePlanToContinue);
   const tone = accessTone(access);
   return (
-    <section className={`flex items-center gap-3.5 rounded-2xl border border-line bg-white p-4 shadow-sm ${className}`} aria-label={t(billing.currentPlan)}>
-      <span className={`grid size-11 shrink-0 place-items-center rounded-xl ${tone === "bad" ? "bg-rose-50 text-rose-600" : tone === "warn" ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}`}>
+    <section className={`flex items-center gap-3.5 rounded-2xl border border-line bg-surface p-4 shadow-sm ${className}`} aria-label={t(billing.currentPlan)}>
+      <span className={`grid size-11 shrink-0 place-items-center rounded-xl ${tone === "bad" ? "bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400" : tone === "warn" ? "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-400" : "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400"}`}>
         <Icon d={tone === "bad" ? paths.lock : paths.card} />
       </span>
       <div className="min-w-0 flex-1">
@@ -309,7 +309,7 @@ function PlanCard({ plan: p, monthly, disabled, onChoose }: { plan: PlanView; mo
       onClick={onChoose}
       disabled={disabled}
       aria-label={`${label}: $${p.priceUsd}${p.lifetime ? ` ${t(billing.ariaOnce)}` : `, ${per}`}${p.bestValue ? `, ${t(billing.ariaBestValue)}` : ""}`}
-      className={`group relative flex h-full min-h-[4.5rem] w-full items-center gap-3 rounded-2xl border bg-white p-4 text-left transition hover:-translate-y-px hover:shadow-md active:translate-y-0 disabled:pointer-events-none disabled:opacity-50 @lg:flex-col @lg:items-stretch @lg:p-5 ${
+      className={`group relative flex h-full min-h-[4.5rem] w-full items-center gap-3 rounded-2xl border bg-surface p-4 text-left transition hover:-translate-y-px hover:shadow-md active:translate-y-0 disabled:pointer-events-none disabled:opacity-50 @lg:flex-col @lg:items-stretch @lg:p-5 ${
         p.bestValue ? "border-messenger shadow-md ring-2 ring-messenger/15" : "border-line shadow-sm"
       } ${ring}`}
     >
@@ -319,13 +319,13 @@ function PlanCard({ plan: p, monthly, disabled, onChoose }: { plan: PlanView; mo
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="font-semibold">{label}</span>
-          {save > 0 && <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">{t(billing.savePct, { pct: save })}</span>}
+          {save > 0 && <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">{t(billing.savePct, { pct: save })}</span>}
         </span>
         <span className="mt-0.5 block text-sm text-muted">{per}</span>
       </span>
       <span className="flex shrink-0 items-center gap-2 @lg:mt-3 @lg:items-end @lg:justify-between">
         <span className="text-2xl font-bold tracking-tight tabular-nums @lg:text-3xl">${p.priceUsd}</span>
-        <span className={`grid size-9 place-items-center rounded-full transition @lg:size-auto @lg:rounded-xl @lg:px-4 @lg:py-2 @lg:text-sm @lg:font-semibold ${p.bestValue ? "bg-messenger text-white" : "bg-paper text-ink group-hover:bg-ink group-hover:text-white"}`}>
+        <span className={`grid size-9 place-items-center rounded-full transition @lg:size-auto @lg:rounded-xl @lg:px-4 @lg:py-2 @lg:text-sm @lg:font-semibold ${p.bestValue ? "bg-messenger text-white" : "bg-paper text-ink group-hover:bg-ink group-hover:text-on-ink"}`}>
           <span className="hidden @lg:inline">{t(billing.choose)}</span>
           <Icon d={paths.chevron} className="size-4 @lg:hidden" />
         </span>
@@ -575,7 +575,7 @@ function PaySheet({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="animate-pop scroll-thin max-h-[94dvh] w-full overflow-y-auto rounded-t-3xl bg-white shadow-2xl sm:max-w-[400px] sm:rounded-3xl"
+        className="animate-pop scroll-thin max-h-[94dvh] w-full overflow-y-auto rounded-t-3xl bg-surface shadow-2xl sm:max-w-[400px] sm:rounded-3xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-line sm:hidden" aria-hidden />
@@ -601,7 +601,7 @@ function PaySheet({
 
           {phase.s === "error" && (
             <div className="py-8 text-center">
-              <span className="mx-auto grid size-12 place-items-center rounded-full bg-rose-50 text-rose-600">
+              <span className="mx-auto grid size-12 place-items-center rounded-full bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400">
                 <Icon d={paths.alert} />
               </span>
               <p role="alert" className="mx-auto mt-3 max-w-xs text-sm text-ink/80">{phase.msg}</p>
@@ -616,7 +616,7 @@ function PaySheet({
 
           {phase.s === "paid" && phase.adding && (
             <div className="grid place-items-center py-10 text-center" role="status">
-              <span className="size-8 animate-spin rounded-full border-[3px] border-emerald-100 border-t-emerald-600" aria-hidden />
+              <span className="size-8 animate-spin rounded-full border-[3px] border-emerald-100 border-t-emerald-600 dark:border-emerald-500/20 dark:border-t-emerald-400" aria-hidden />
               <h3 className="mt-4 text-lg font-bold tracking-tight">{t(billing.paidAddingTime)}</h3>
               <p className="mt-1 max-w-xs text-sm text-muted">{t(billing.paidCameThrough)}</p>
             </div>
@@ -624,7 +624,7 @@ function PaySheet({
 
           {phase.s === "paid" && !phase.adding && (
             <div className="py-6 text-center" role="status">
-              <span className="mx-auto grid size-16 place-items-center rounded-full bg-emerald-50 text-emerald-600 ring-8 ring-emerald-50/60">
+              <span className="mx-auto grid size-16 place-items-center rounded-full bg-emerald-50 text-emerald-600 ring-8 ring-emerald-50/60 dark:bg-emerald-500/15 dark:text-emerald-400 dark:ring-emerald-500/10">
                 <Icon d={paths.check} className="size-8" />
               </span>
               <h3 className="mt-5 text-xl font-bold tracking-tight">{t(billing.paidThanks)}</h3>
@@ -641,7 +641,7 @@ function PaySheet({
 
           {phase.s === "problem" && (
             <div className="py-8 text-center">
-              <span className="mx-auto grid size-12 place-items-center rounded-full bg-amber-50 text-amber-700">
+              <span className="mx-auto grid size-12 place-items-center rounded-full bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-400">
                 <Icon d={paths.alert} />
               </span>
               <p role="alert" className="mx-auto mt-3 max-w-xs text-sm text-ink/80">
@@ -684,7 +684,7 @@ function QrView({
     <div>
       {/* The KHQR card as the KHQR guideline draws it: red header with the logo and its corner tag, merchant and
           amount, a dashed tear line, then the code with the currency mark in the middle. */}
-      <div className="mx-auto w-full max-w-[290px] overflow-hidden rounded-[22px] bg-white shadow-[0_12px_40px_-12px_rgba(15,20,25,0.28)] ring-1 ring-black/5">
+      <div className="mx-auto w-full max-w-[290px] overflow-hidden rounded-[22px] bg-white text-ink shadow-[0_12px_40px_-12px_rgba(15,20,25,0.28)] ring-1 ring-black/5 [--color-ink:#0f1419] [--color-on-ink:#ffffff] [--color-surface:#ffffff] dark:shadow-none">
         <div className="relative grid h-[52px] place-items-center bg-[#E1232E]">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/pay/khqr-logo.svg" alt="KHQR" width={72} height={17} className="h-[17px] w-auto" />
@@ -781,7 +781,7 @@ export function PlansPanel({ info, onClose, onAccess }: { info: BillingInfo; onC
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/30" onClick={onClose}>
       <div className="scroll-thin h-full w-full max-w-2xl overflow-y-auto bg-paper shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-line bg-white/95 px-5 py-3 backdrop-blur">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-line bg-surface/95 px-5 py-3 backdrop-blur">
           <h2 className="text-lg font-semibold">{t(billing.yourPlan)}</h2>
           <button type="button" onClick={onClose} className={`-mr-2 grid size-11 place-items-center rounded-xl text-muted hover:bg-paper ${ring}`} aria-label={t(common.close)}>
             <Icon d={paths.close} />
@@ -811,7 +811,7 @@ export function PlanEndingBanner({ access, onPlans }: { access: Access; onPlans:
       ? t(trial ? billing.trialEndsWithinDay : billing.planEndsWithinDay)
       : t(trial ? billing.trialEndsIn : billing.planEndsIn, { days: days(t, access.daysLeft) });
   return (
-    <div className="mx-3 mb-2 flex items-center gap-2 rounded-xl border border-messenger/20 bg-messenger/5 py-1.5 pr-1 pl-3 text-xs text-ink">
+    <div className="mx-3 mb-2 flex items-center gap-2 rounded-xl border border-messenger/20 bg-messenger/5 py-1.5 dark:bg-messenger/10 pr-1 pl-3 text-xs text-ink">
       <Icon d={paths.clock} className="size-4 shrink-0 text-messenger" />
       <span className="min-w-0 flex-1">
         <b>{ends}</b> {t(billing.keepChatsOpen)}
@@ -826,7 +826,7 @@ export function PlanEndingBanner({ access, onPlans }: { access: Access; onPlans:
           setHidden(true);
         }}
         aria-label={t(billing.dismiss)}
-        className={`grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-white ${ring}`}
+        className={`grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface ${ring}`}
       >
         <Icon d={paths.close} className="size-4" />
       </button>

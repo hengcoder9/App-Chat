@@ -14,7 +14,7 @@ export default function ErrorPage({ error, retry }: { error: unknown; retry: () 
   }, [error]);
   return (
     <main className="flex min-h-dvh flex-col items-center justify-center px-4 py-10">
-      <div role="alert" className="w-full max-w-md rounded-2xl border border-line bg-white p-5 shadow-sm">
+      <div role="alert" className="w-full max-w-md rounded-2xl border border-line bg-surface p-5 shadow-sm">
         <Logo className="mb-3 size-10" />
         <h1 className="text-lg font-bold tracking-tight">{t(common.somethingWentWrong)}</h1>
         <p className="mt-2 text-sm text-muted">{t(common.errorPageText)}</p>

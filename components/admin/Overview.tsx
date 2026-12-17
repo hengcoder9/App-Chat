@@ -35,7 +35,7 @@ export function Overview({ summary }: { summary: Summary }) {
       />
 
       {s?.setupError && (
-        <div role="alert" className="mb-4 flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+        <div role="alert" className="mb-4 flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
           <Icon d={paths.alert} className="mt-0.5 size-5 shrink-0" />
           <div className="min-w-0">
             <p className="font-semibold">{t(A.hostingIncomplete)}</p>
@@ -51,7 +51,7 @@ export function Overview({ summary }: { summary: Summary }) {
       )}
 
       {conn && problems.length > 0 && (
-        <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+        <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
           <p className="flex items-center gap-2 font-semibold">
             <Icon d={paths.alert} className="size-5 shrink-0" />
             {problems.length === 1 ? t(A.connNeedsAttentionOne) : t(A.connNeedAttentionMany, { count: problems.length })}
@@ -66,7 +66,7 @@ export function Overview({ summary }: { summary: Summary }) {
         </div>
       )}
       {conn && !problems.length && !s?.setupError && conn.working > 0 && (
-        <p role="status" className="mb-4 flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
+        <p role="status" className="mb-4 flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300">
           <Icon d={paths.check} className="size-5 shrink-0" />
           {t(A.allWorking)}
         </p>
@@ -107,7 +107,7 @@ export function Overview({ summary }: { summary: Summary }) {
 
         <OverviewCard
           title={t(A.navUsers)}
-          icon={<span className="grid size-10 place-items-center rounded-xl bg-ink text-white"><Icon d={paths.users} className="size-5" /></span>}
+          icon={<span className="grid size-10 place-items-center rounded-xl bg-ink text-on-ink"><Icon d={paths.users} className="size-5" /></span>}
           res={users}
           health={users.data && { tone: "ok", label: t(users.data.length === 1 ? A.usersOne : A.usersMany, { count: users.data.length }) }}
           manage="users"
@@ -171,7 +171,7 @@ function OverviewCard<T>({
         ) : (
           <>
             {children}
-            {health?.hint && health.tone !== "ok" && <p className={`mt-3 text-sm break-words ${health.tone === "bad" ? "text-rose-700" : health.tone === "warn" ? "text-amber-800" : "text-muted"}`}>{health.hint}</p>}
+            {health?.hint && health.tone !== "ok" && <p className={`mt-3 text-sm break-words ${health.tone === "bad" ? "text-rose-700 dark:text-rose-400" : health.tone === "warn" ? "text-amber-800 dark:text-amber-400" : "text-muted"}`}>{health.hint}</p>}
             {res.error && (
               <div className="mt-3">
                 <ErrorLine error={t(A.couldntRefreshX, { error: res.error })} onRetry={() => void res.reload()} />
@@ -215,7 +215,7 @@ function TelegramAccounts({ s }: { s: NonNullable<Summary["status"]["data"]> }) 
           <div className="min-w-0 flex-1">
             <p className="truncate text-sm font-medium">{a.name || t(A.telegramAccount)}</p>
             <p className="text-xs break-words text-muted">
-              {!a.connected ? <span className="text-rose-700">{a.error ? t(A.signedOutErr, { error: a.error }) : t(A.signedOut)}</span> : a.syncError ? <span className="text-amber-800">{t(A.syncProblemErr, { error: a.syncError })}</span> : a.lastSync ? t(A.syncedAgo, { ago: ago(a.lastSync, lang) }) : t(A.connectedNotSynced)}
+              {!a.connected ? <span className="text-rose-700 dark:text-rose-400">{a.error ? t(A.signedOutErr, { error: a.error }) : t(A.signedOut)}</span> : a.syncError ? <span className="text-amber-800 dark:text-amber-400">{t(A.syncProblemErr, { error: a.syncError })}</span> : a.lastSync ? t(A.syncedAgo, { ago: ago(a.lastSync, lang) }) : t(A.connectedNotSynced)}
               {a.live ? ` · ${t(A.live)}` : ""}
               {a.ownerName ? ` · ${t(A.byName, { name: a.ownerName })}` : ""}
             </p>
@@ -255,7 +255,7 @@ function Messenger({ s }: { s: NonNullable<Summary["status"]["data"]> }) {
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium">{p.name}</p>
                 <p className="text-xs break-words text-muted">
-                  {p.tokenError ? <span className="text-rose-700">{t(A.connectAgainErr, { error: p.tokenError })}</span> : p.subscribed === false || p.subscribeError ? <span className="text-amber-800">{t(A.notReceivingMessages)}{p.subscribeError ? `: ${p.subscribeError}` : ""}</span> : t(A.receivingMessages)}
+                  {p.tokenError ? <span className="text-rose-700 dark:text-rose-400">{t(A.connectAgainErr, { error: p.tokenError })}</span> : p.subscribed === false || p.subscribeError ? <span className="text-amber-800 dark:text-amber-400">{t(A.notReceivingMessages)}{p.subscribeError ? `: ${p.subscribeError}` : ""}</span> : t(A.receivingMessages)}
                   {p.connectedByName ? ` · ${t(A.byName, { name: p.connectedByName })}` : ""}
                 </p>
               </div>
@@ -298,9 +298,9 @@ function UsersBody({ list }: { list: { id: string; name: string; avatarUrl?: str
       </div>
       <div className="flex -space-x-2" aria-hidden>
         {list.slice(0, 5).map((u) => (
-          <UserAvatar key={u.id} name={u.name} src={u.avatarUrl} className="size-9 text-xs ring-2 ring-white" />
+          <UserAvatar key={u.id} name={u.name} src={u.avatarUrl} className="size-9 text-xs ring-2 ring-surface" />
         ))}
-        {list.length > 5 && <span className="grid size-9 place-items-center rounded-full bg-paper text-xs font-semibold text-muted ring-2 ring-white">+{list.length - 5}</span>}
+        {list.length > 5 && <span className="grid size-9 place-items-center rounded-full bg-paper text-xs font-semibold text-muted ring-2 ring-surface">+{list.length - 5}</span>}
       </div>
     </div>
   );

@@ -5,12 +5,36 @@
   --font-sans: var(--font-inter), var(--font-kantumruy), "Khmer UI", "Leelawadee UI", ui-sans-serif, system-ui, sans-serif, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji";
   /* Chat text (bubbles, composer, chat-list previews: class font-chat): Khmer letters in the font picked in Settings. */
   --font-chat: var(--font-inter), var(--font-khmer), ui-sans-serif, system-ui, sans-serif, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji";
+  /*
+   * Named colors, switched for dark mode below. Use these instead of white/black/gray:
+   * ink = main text (and dark buttons), on-ink = text on bg-ink, paper = page background,
+   * surface = cards, panels, bubbles, inputs (was bg-white), line = borders, muted = secondary text.
+   */
   --color-ink: #0f1419;
+  --color-on-ink: #ffffff;
   --color-paper: #f6f7f9;
+  --color-surface: #ffffff;
   --color-line: #e5e7eb;
   --color-muted: #6b7280;
   --color-messenger: #0866ff;
   --color-telegram: #229ed9;
+}
+
+/* Dark mode: <html data-theme="dark"> (components/theme.ts sets it, before the page is drawn). */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+:root { color-scheme: light; }
+:root[data-theme="dark"] {
+  color-scheme: dark; /* scrollbars, form controls, audio/video players */
+  --color-ink: #e7e9ea;
+  --color-on-ink: #0f1419;
+  --color-paper: #0d1117;
+  --color-surface: #161b22;
+  --color-line: #2d333b;
+  --color-muted: #8b949e;
+}
+/* Messenger blue as text only: #0866ff is 3.6:1 on the dark surface, this is 5.4:1. Low specificity, so hover/group-hover colours still win. */
+@layer utilities {
+  :where([data-theme="dark"]) .text-messenger { color: #4d8eff; }
 }
 
 /* Khmer font for chat text (components/khmer-fonts.ts). Each falls back to Kantumruy Pro, then the device's own. */
@@ -59,6 +83,7 @@ body { background: var(--color-paper); color: var(--color-ink); -webkit-tap-high
 body { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
 
 .scroll-thin { scrollbar-width: thin; scrollbar-color: #d1d5db transparent; }
+:root[data-theme="dark"] .scroll-thin { scrollbar-color: #3d444d transparent; }
 
 @keyframes pop { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .animate-pop { animation: pop 160ms ease-out; }

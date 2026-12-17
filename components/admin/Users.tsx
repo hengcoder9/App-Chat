@@ -188,7 +188,7 @@ export function Users({ users }: { users: Resource<AdminUser[]> }) {
                           aria-label={t(A.changePlanOf, { email: u.email })}
                           title={t(A.plan)}
                           onChange={(e) => void changePlan(u, e.target.value)}
-                          className={`min-h-11 rounded-full border border-line bg-white px-3 py-1 text-xs font-semibold text-ink/80 sm:min-h-9 ${ring}`}
+                          className={`min-h-11 rounded-full border border-line bg-surface px-3 py-1 text-xs font-semibold text-ink/80 sm:min-h-9 ${ring}`}
                         >
                           <option value="" disabled>
                             {t(A.changePlan)}
@@ -217,7 +217,7 @@ export function Users({ users }: { users: Resource<AdminUser[]> }) {
                             <Icon d={paths.key} className="size-4" />
                             {t(A.resetPassword)}
                           </button>
-                          <button type="button" onClick={() => void remove(u)} aria-label={t(A.deleteX, { email: u.email })} className={`inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2.5 text-xs sm:min-h-9 font-medium text-rose-600 transition hover:bg-rose-50 ${ring}`}>
+                          <button type="button" onClick={() => void remove(u)} aria-label={t(A.deleteX, { email: u.email })} className={`inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2.5 text-xs sm:min-h-9 font-medium text-rose-600 transition hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15 ${ring}`}>
                             <Icon d={paths.trash} className="size-4" />
                             {t(common.delete)}
                           </button>

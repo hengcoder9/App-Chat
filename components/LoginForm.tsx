@@ -40,7 +40,7 @@ export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"
     setError(((await r.json().catch(() => ({}))) as { error?: string }).error ?? t(common.somethingWentWrong));
   }
 
-  const input = "w-full rounded-xl border border-line bg-white px-3.5 py-2.5 text-[15px] outline-none transition focus:border-messenger focus:ring-4 focus:ring-messenger/10";
+  const input = "w-full rounded-xl border border-line bg-surface px-3.5 py-2.5 text-[15px] outline-none transition focus:border-messenger focus:ring-4 focus:ring-messenger/10";
 
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">
@@ -53,7 +53,7 @@ export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"
           </p>
         </div>
 
-        <form onSubmit={submit} className="space-y-3 rounded-2xl border border-line bg-white p-5 shadow-sm">
+        <form onSubmit={submit} className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-sm">
           {setup && (
             <Field label={t(auth.name)}>
               <input className={input} value={form.name} onChange={set("name")} autoComplete="name" placeholder={t(auth.namePlaceholder)} />
@@ -76,9 +76,9 @@ export default function LoginForm({ mode, needsCode }: { mode: "login" | "setup"
             </Field>
           )}
 
-          {error && <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>}
+          {error && <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">{error}</p>}
 
-          <button disabled={busy} className="w-full rounded-xl bg-ink py-2.5 text-[15px] font-semibold text-white transition hover:bg-ink/90 disabled:opacity-60">
+          <button disabled={busy} className="w-full rounded-xl bg-ink py-2.5 text-[15px] font-semibold text-on-ink transition hover:bg-ink/90 disabled:opacity-60">
             {t(busy ? common.pleaseWait : setup ? auth.createAccount : auth.signIn)}
           </button>
         </form>

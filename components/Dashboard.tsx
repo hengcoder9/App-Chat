@@ -18,10 +18,11 @@ const SERIES: { key: Platform; color: string }[] = [
   { key: "messenger", color: "#0866ff" },
   { key: "telegram", color: "#229ed9" },
 ];
-/* One-hue sequential ramp (light → dark) for the heatmap. */
-const RAMP = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"];
-const EMPTY_CELL = "#f1f3f5";
-const GRID = "#eceef1";
+/* One-hue sequential ramp (light → dark) for the heatmap. Classes; reversed in dark mode so busier still reads stronger. */
+const RAMP = ["bg-[#cce3fd] dark:bg-[#0e3d7e]", "bg-[#9dc8f7] dark:bg-[#1757ac]", "bg-[#6aabf1] dark:bg-[#2370cd]", "bg-[#338ced]", "bg-[#2370cd] dark:bg-[#6aabf1]", "bg-[#1757ac] dark:bg-[#9dc8f7]", "bg-[#0e3d7e] dark:bg-[#cce3fd]"];
+/* Empty heatmap cells and chart grid lines: classes (not hex), so they switch in dark mode. */
+const EMPTY_CELL = "bg-[#f1f3f5] dark:bg-line";
+const GRID = "stroke-[#eceef1] dark:stroke-line";
 /** Heatmap row labels (narrow column) and the weekday names used in tooltips, Monday first. */
 const DAYS_SHORT: Entry[] = [ds.dayMonShort, ds.dayTueShort, ds.dayWedShort, ds.dayThuShort, ds.dayFriShort, ds.daySatShort, ds.daySunShort];
 const DAYS: Entry[] = [ds.dayMon, ds.dayTue, ds.dayWed, ds.dayThu, ds.dayFri, ds.daySat, ds.daySun];
@@ -231,7 +232,7 @@ export default function Dashboard() {
 
   return (
     <div className="min-h-dvh">
-      <header className="sticky top-0 z-20 border-b border-line bg-white/90 backdrop-blur">
+      <header className="sticky top-0 z-20 border-b border-line bg-surface/90 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
           <Link href="/" className="rounded-lg p-1.5 text-muted hover:bg-paper sm:hidden" aria-label={t(ds.backToInbox)}><Icon d={paths.back} /></Link>
           <h1 className="mr-auto text-lg font-bold tracking-tight">{t(ds.title)}</h1>
@@ -284,7 +285,7 @@ function Segmented<T extends string | number>({ label, value, options, onChange 
   return (
     <div role="radiogroup" aria-label={label} className="flex rounded-lg bg-paper p-0.5 text-xs">
       {options.map(([v, text]) => (
-        <button key={String(v)} role="radio" aria-checked={value === v} onClick={() => onChange(v)} className={`shrink-0 rounded-md px-2.5 py-1.5 font-medium whitespace-nowrap transition ${value === v ? "bg-white text-ink shadow-sm" : "text-muted hover:text-ink"}`}>
+        <button key={String(v)} role="radio" aria-checked={value === v} onClick={() => onChange(v)} className={`shrink-0 rounded-md px-2.5 py-1.5 font-medium whitespace-nowrap transition ${value === v ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink"}`}>
           {text}
         </button>
       ))}
@@ -295,7 +296,7 @@ function Segmented<T extends string | number>({ label, value, options, onChange 
 function Card({ title, subtitle, className = "", action, children }: { title: string; subtitle?: string; className?: string; action?: React.ReactNode; children: React.ReactNode }) {
   return (
     // min-w-0: in a grid, wide content (the heatmap) scrolls inside the card instead of widening the page.
-    <section className={`min-w-0 rounded-2xl border border-line bg-white p-4 shadow-sm sm:p-5 ${className}`}>
+    <section className={`min-w-0 rounded-2xl border border-line bg-surface p-4 shadow-sm sm:p-5 ${className}`}>
       <div className="mb-4 flex items-start justify-between gap-3">
         <div>
           <h2 className="font-semibold">{title}</h2>
@@ -327,7 +328,7 @@ function Kpis({ stats }: { stats: Stats }) {
   return (
     <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
       {tiles.map((k) => (
-        <div key={k.key} className="rounded-2xl border border-line bg-white p-4 shadow-sm">
+        <div key={k.key} className="rounded-2xl border border-line bg-surface p-4 shadow-sm">
           <div className="text-xs font-medium text-muted">{k.label}</div>
           <div className="mt-1 text-[28px] leading-tight font-semibold tracking-tight">{k.value}</div>
           {k.delta && <div className="mt-0.5 text-xs font-medium text-ink/80">{k.delta}</div>}
@@ -436,7 +437,7 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
             <svg width={width} height={H + AXIS} role="img" aria-label={t(ds.chartAria, { list: series.map((s, i) => `${platformName(s.key)} ${seriesTotals[i]}`).join(", ") })}>
               {ticks.map((t) => (
                 <g key={t}>
-                  <line x1={LEFT} x2={width - RIGHT} y1={y(t) + 0.5} y2={y(t) + 0.5} stroke={GRID} />
+                  <line x1={LEFT} x2={width - RIGHT} y1={y(t) + 0.5} y2={y(t) + 0.5} className={GRID} />
                   <text x={LEFT - 8} y={y(t)} dy="0.32em" textAnchor="end" className="fill-muted text-[10px] tabular-nums">{nf(t)}</text>
                 </g>
               ))}
@@ -473,13 +474,13 @@ function DailyChart({ stats, series }: { stats: Stats; series: typeof SERIES }) 
                   </g>
                 );
               })}
-              <line x1={LEFT} x2={width - RIGHT} y1={H + 0.5} y2={H + 0.5} stroke="#d5d9de" />
+              <line x1={LEFT} x2={width - RIGHT} y1={H + 0.5} y2={H + 0.5} className="stroke-[#d5d9de] dark:stroke-muted/40" />
             </svg>
           )}
           {empty && <p className="pointer-events-none absolute inset-0 grid place-items-center text-sm text-muted">{t(ds.noMessages)}</p>}
           {hover !== null && rows[hover] && (
             <div
-              className="pointer-events-none absolute top-2 z-10 w-48 rounded-xl border border-line bg-white p-3 text-xs shadow-lg"
+              className="pointer-events-none absolute top-2 z-10 w-48 rounded-xl border border-line bg-surface p-3 text-xs shadow-lg"
               style={{ left: Math.min(Math.max(0, LEFT + hover * band + band / 2 - 96), Math.max(0, width - 192)) }}
             >
               <div className="mb-1.5 font-semibold">{longDate(lang, rows[hover].date)}</div>
@@ -530,8 +531,7 @@ function Heatmap({ heat }: { heat: number[][] }) {
                   aria-label={`${t(DAYS[d])} ${hourLabel(h)}: ${t(ds.nMessages, { count: v })}`}
                   onMouseEnter={() => setHover({ d, h })}
                   onFocus={() => setHover({ d, h })}
-                  className={`h-[18px] rounded-[3px] outline-none ${hover && (hover.d !== d || hover.h !== h) ? "opacity-80" : ""} focus:ring-2 focus:ring-ink`}
-                  style={{ background: color(v) }}
+                  className={`h-[18px] rounded-[3px] outline-none ${hover && (hover.d !== d || hover.h !== h) ? "opacity-80" : ""} focus:ring-2 focus:ring-ink ${color(v)}`}
                 />
               ))}
             </div>
@@ -542,7 +542,7 @@ function Heatmap({ heat }: { heat: number[][] }) {
           ))}
         </div>
         {hover && (
-          <div className="pointer-events-none absolute top-0 right-0 rounded-lg border border-line bg-white px-2.5 py-1.5 text-xs shadow-md">
+          <div className="pointer-events-none absolute top-0 right-0 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs shadow-md">
             <b>{t(DAYS[hover.d])} {hourLabel(hover.h)}–{hourLabel((hover.h + 1) % 24)}</b> · {t(ds.nMessages, { count: heat[hover.d][hover.h] })}
           </div>
         )}
@@ -551,8 +551,8 @@ function Heatmap({ heat }: { heat: number[][] }) {
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-muted">
         <div className="flex items-center gap-1.5" aria-label={t(ds.colourScale)}>
           {t(ds.fewer)}
-          <span className="size-3 rounded-[3px]" style={{ background: EMPTY_CELL }} />
-          {RAMP.map((c) => <span key={c} className="size-3 rounded-[3px]" style={{ background: c }} />)}
+          <span className={`size-3 rounded-[3px] ${EMPTY_CELL}`} />
+          {RAMP.map((c) => <span key={c} className={`size-3 rounded-[3px] ${c}`} />)}
           {t(ds.more)}
         </div>
         {busiest.length > 0 && (

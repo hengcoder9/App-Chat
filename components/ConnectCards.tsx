@@ -50,7 +50,7 @@ function LockedNote({ onPlans }: { onPlans?: () => void }) {
     <div className="mt-3 flex items-center gap-3 rounded-lg bg-paper px-3 py-2 text-xs text-ink/80">
       <span className="min-w-0 flex-1">{t(settings.planEndedLocked)}</span>
       {onPlans && (
-        <button type="button" onClick={onPlans} className="min-h-11 shrink-0 rounded-lg px-2 font-semibold text-messenger hover:bg-white">
+        <button type="button" onClick={onPlans} className="min-h-11 shrink-0 rounded-lg px-2 font-semibold text-messenger hover:bg-surface">
           {t(settings.seePlans)}
         </button>
       )}
@@ -59,7 +59,7 @@ function LockedNote({ onPlans }: { onPlans?: () => void }) {
 }
 
 function Badge({ ok, text }: { ok: boolean; text: string }) {
-  return <span className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium ${ok ? "bg-emerald-50 text-emerald-700" : "bg-gray-100 text-muted"}`}>{text}</span>;
+  return <span className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium ${ok ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" : "bg-gray-100 text-muted dark:bg-white/10"}`}>{text}</span>;
 }
 
 /* ---------------- Telegram: your own account ---------------- */
@@ -187,7 +187,7 @@ export function TelegramAccountCard({ s, isAdmin, userId, locked, onPlans, onCha
               <span className={`size-2 shrink-0 rounded-full ${a.connected ? "bg-emerald-500" : "bg-amber-500"}`} />
               <div className="min-w-0 flex-1">
                 <div className="truncate text-sm font-medium">{a.name ?? t(settings.tgAccountFallback)}</div>
-                <div className={`text-xs ${a.connected && !a.syncError ? "text-muted" : "text-amber-700"}`}>
+                <div className={`text-xs ${a.connected && !a.syncError ? "text-muted" : "text-amber-700 dark:text-amber-400"}`}>
                   {a.connected ? a.syncError ?? t(settings.tgAccountLive) : a.error ?? t(settings.tgAccountSignedOut)}
                 </div>
                 <ConnectedBy name={a.ownerName} at={a.connectedAt} mine={a.ownerId === userId} />
@@ -196,7 +196,7 @@ export function TelegramAccountCard({ s, isAdmin, userId, locked, onPlans, onCha
                 <button
                   onClick={() => void signOutTelegram(a)}
                   disabled={busyId !== null}
-                  className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-60"
+                  className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-60 dark:text-rose-400 dark:hover:bg-rose-500/15"
                 >
                   {busyId === a.id ? t(settings.signingOut) : t(a.connected ? common.signOut : common.remove)}
                 </button>
@@ -206,8 +206,8 @@ export function TelegramAccountCard({ s, isAdmin, userId, locked, onPlans, onCha
         </ul>
       )}
 
-      {s?.error && !accounts.length && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{s.error}</p>}
-      {error && !showForm && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</p>}
+      {s?.error && !accounts.length && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">{s.error}</p>}
+      {error && !showForm && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">{error}</p>}
 
       {locked && !active ? (
         <LockedNote onPlans={onPlans} />
@@ -236,7 +236,7 @@ export function TelegramAccountCard({ s, isAdmin, userId, locked, onPlans, onCha
             <>
               <div className="mb-3 grid grid-cols-2 rounded-lg bg-paper p-1 text-sm">
                 {(["qr", "phone"] as const).map((k) => (
-                  <button key={k} onClick={() => setTab(k)} className={`rounded-md py-1.5 font-medium transition ${tab === k ? "bg-white shadow-sm" : "text-muted"}`}>
+                  <button key={k} onClick={() => setTab(k)} className={`rounded-md py-1.5 font-medium transition ${tab === k ? "bg-surface shadow-sm" : "text-muted"}`}>
                     {t(k === "qr" ? settings.qrCode : settings.phoneNumber)}
                   </button>
                 ))}
@@ -293,7 +293,7 @@ export function TelegramAccountCard({ s, isAdmin, userId, locked, onPlans, onCha
             </form>
           )}
 
-          {(error || login.error) && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{error || login.error}</p>}
+          {(error || login.error) && <p className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">{error || login.error}</p>}
 
           {active && (
             <button onClick={() => post({ action: "cancel" })} className="mt-2 w-full rounded-lg py-1.5 text-xs text-muted hover:bg-paper">{t(common.cancel)}</button>
@@ -451,12 +451,12 @@ export function FacebookCard({
       </div>
 
       {flash && (
-        <p className={`mt-3 rounded-lg px-3 py-2 text-xs ${ok ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
+        <p className={`mt-3 rounded-lg px-3 py-2 text-xs ${ok ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300" : "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"}`}>
           {ok ? flash.slice(3) : flash}
         </p>
       )}
-      {s?.error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{s.error}</p>}
-      {error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{error}</p>}
+      {s?.error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">{s.error}</p>}
+      {error && <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">{error}</p>}
 
       {pages.length > 0 && (
         <ul className="mt-3 divide-y divide-line rounded-xl border border-line">
@@ -472,7 +472,7 @@ export function FacebookCard({
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-medium">{p.name}</div>
-                  <div className={`text-xs ${problem ? "text-rose-600" : "text-muted"}`}>
+                  <div className={`text-xs ${problem ? "text-rose-600 dark:text-rose-400" : "text-muted"}`}>
                     {problem ?? (p.subscribed ? `${t(settings.fbReceiving)}${p.checkedAt ? ` · ${t(settings.fbCheckedAgo, { ago: ago(t, lang, p.checkedAt) })}` : ""}` : t(settings.fbNotChecked))}
                   </div>
                   <ConnectedBy name={p.connectedByName} at={p.connectedAt} mine={p.connectedBy === userId} />
@@ -486,7 +486,7 @@ export function FacebookCard({
                         {t(checking === p.id ? settings.checking : settings.fbCheckFix)}
                       </button>
                     )}
-                    <button onClick={() => void disconnect(p.id, p.name)} className="text-xs text-rose-600 hover:underline">{t(settings.fbDisconnect)}</button>
+                    <button onClick={() => void disconnect(p.id, p.name)} className="text-xs text-rose-600 hover:underline dark:text-rose-400">{t(settings.fbDisconnect)}</button>
                   </div>
                 )}
               </li>
@@ -537,14 +537,14 @@ export function FacebookCard({
                     m3: <code>messaging_postbacks</code>,
                   })}
                   <CopyField label="Callback URL" value={webhook} />
-                  {setup?.verifyToken ? <CopyField label="Verify token" value={setup.verifyToken} secret /> : <p className="mt-1.5 text-rose-600">{t(settings.fbNoVerifyToken)}</p>}
-                  <p className={`mt-1.5 ${setup?.verifiedAt ? "text-emerald-700" : ""}`}>{setup?.verifiedAt ? t(settings.fbVerified, { ago: ago(t, lang, setup.verifiedAt) }) : t(settings.fbNotVerified)}</p>
+                  {setup?.verifyToken ? <CopyField label="Verify token" value={setup.verifyToken} secret /> : <p className="mt-1.5 text-rose-600 dark:text-rose-400">{t(settings.fbNoVerifyToken)}</p>}
+                  <p className={`mt-1.5 ${setup?.verifiedAt ? "text-emerald-700 dark:text-emerald-400" : ""}`}>{setup?.verifiedAt ? t(settings.fbVerified, { ago: ago(t, lang, setup.verifiedAt) }) : t(settings.fbNotVerified)}</p>
                 </Step>
                 <Step n={4} done={pagesOk} title={t(settings.fbStep4Title)}>
                   {rich(t(settings.fbStep4), { button: <b>{t(settings.fbContinue)}</b> })}
                 </Step>
                 <Step n={5} done={Boolean(setup?.lastEventAt)} title={t(settings.fbStep5Title)}>
-                  {setup?.lastEventAt ? <span className="text-emerald-700">{t(settings.fbLastFromMeta, { ago: ago(t, lang, setup.lastEventAt) })}</span> : t(settings.fbSendTest)}
+                  {setup?.lastEventAt ? <span className="text-emerald-700 dark:text-emerald-400">{t(settings.fbLastFromMeta, { ago: ago(t, lang, setup.lastEventAt) })}</span> : t(settings.fbSendTest)}
                 </Step>
               </ol>
             )}

@@ -92,7 +92,7 @@ export function DataSection({ data }: { data: Resource<DataInfo> }) {
         {actions.map((a) => (
           <section key={a.id} className={`${card} p-4 sm:p-5`} aria-labelledby={`admin-data-${a.id}`}>
             <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-              <span className={`grid size-10 shrink-0 place-items-center rounded-xl ${a.danger ? "bg-rose-50 text-rose-600" : "bg-paper text-ink ring-1 ring-line"}`}>
+              <span className={`grid size-10 shrink-0 place-items-center rounded-xl ${a.danger ? "bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400" : "bg-paper text-ink ring-1 ring-line"}`}>
                 <Icon d={a.icon} className="size-5" />
               </span>
               <div className="min-w-0 flex-1">
@@ -107,7 +107,7 @@ export function DataSection({ data }: { data: Resource<DataInfo> }) {
               )}
             </div>
             {confirm === a.id && (
-              <div role="group" aria-label={t(A.confirmX, { title: a.title })} className={`mt-4 flex flex-col gap-3 rounded-xl px-4 py-3 text-sm sm:flex-row sm:items-center ${a.danger ? "bg-rose-50 text-rose-800 ring-1 ring-rose-200" : "bg-paper ring-1 ring-line"}`}>
+              <div role="group" aria-label={t(A.confirmX, { title: a.title })} className={`mt-4 flex flex-col gap-3 rounded-xl px-4 py-3 text-sm sm:flex-row sm:items-center ${a.danger ? "bg-rose-50 text-rose-800 ring-1 ring-rose-200 dark:bg-rose-500/15 dark:text-rose-200 dark:ring-rose-500/30" : "bg-paper ring-1 ring-line"}`}>
                 <span className="flex flex-1 items-start gap-2">
                   {a.danger && <Icon d={paths.alert} className="mt-0.5 size-4 shrink-0" />}
                   {a.confirmText}

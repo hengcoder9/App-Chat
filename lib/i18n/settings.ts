@@ -50,6 +50,11 @@ export const settings = {
   savePassword: { en: "Save password", km: "រក្សាទុកពាក្យសម្ងាត់" },
 
   // ---- Khmer font ----
+  appearance: { en: "Appearance", km: "រូបរាង" },
+  appearanceHint: { en: "Light or dark colors, on this device.", km: "ពណ៌ភ្លឺ ឬពណ៌ងងឹត នៅលើឧបករណ៍នេះ។" },
+  themeLight: { en: "Light", km: "ភ្លឺ" },
+  themeDark: { en: "Dark", km: "ងងឹត" },
+  themeSystem: { en: "Same as device", km: "ដូចឧបករណ៍" },
   khmerFont: { en: "Khmer font", km: "ពុម្ពអក្សរខ្មែរ" },
   khmerFontHint: { en: "The font for Khmer text in chats, on this device.", km: "ពុម្ពអក្សរសម្រាប់អត្ថបទខ្មែរក្នុងការសន្ទនា នៅលើឧបករណ៍នេះ។" },
   fontNoteKantumruy: { en: "Modern, clean (default)", km: "ទំនើប ស្អាត (លំនាំដើម)" },

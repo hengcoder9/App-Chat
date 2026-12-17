@@ -92,7 +92,7 @@ export function AttachmentView({ a, out }: { a: Attachment; out: boolean }) {
     );
     // With a known size: a fixed box showing the blurred preview, the photo fading in over it.
     const img = box ? (
-      <span className="relative mb-1 block max-w-full overflow-hidden rounded-lg bg-black/5" style={box}>
+      <span className="relative mb-1 block max-w-full overflow-hidden rounded-lg bg-black/5 dark:bg-white/5" style={box}>
         {a.preview && <Preview src={a.preview} />}
         {real}
       </span>
@@ -146,7 +146,7 @@ export function AttachmentView({ a, out }: { a: Attachment; out: boolean }) {
         preload={gif ? "auto" : "none"}
         onError={() => setBroken(true)}
         onClick={gif && view ? view : undefined}
-        className={`mb-1 max-h-72 max-w-full rounded-lg bg-black/5 ${gif && view ? "cursor-zoom-in" : ""}`}
+        className={`mb-1 max-h-72 max-w-full rounded-lg bg-black/5 dark:bg-white/5 ${gif && view ? "cursor-zoom-in" : ""}`}
       />
     );
     if (!view || gif) return player;
@@ -190,7 +190,7 @@ export function AttachmentView({ a, out }: { a: Attachment; out: boolean }) {
       download={a.name ?? true}
       className={`mb-1 flex min-w-52 items-center gap-2.5 rounded-xl px-2.5 py-2 ${out ? "bg-white/15 hover:bg-white/25" : "bg-paper hover:bg-line/60"}`}
     >
-      <span className={`grid size-9 shrink-0 place-items-center rounded-lg ${out ? "bg-white/20" : "bg-white"}`}>
+      <span className={`grid size-9 shrink-0 place-items-center rounded-lg ${out ? "bg-white/20" : "bg-surface"}`}>
         <Icon d={paths.file} className="size-4.5" />
       </span>
       <span className="min-w-0 flex-1">

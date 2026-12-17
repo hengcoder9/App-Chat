@@ -191,28 +191,28 @@ export function SectionLink({ to, className, children, current, ref, ...rest }: 
 /* ---------------- Look ---------------- */
 
 /** Keyboard focus ring for buttons and links. */
-export const ring = "outline-none focus-visible:ring-2 focus-visible:ring-messenger/60 focus-visible:ring-offset-2";
+export const ring = "outline-none focus-visible:ring-2 focus-visible:ring-messenger/60 focus-visible:ring-offset-2 focus-visible:ring-offset-surface";
 
-export const input = "min-h-11 w-full rounded-xl border border-line bg-white px-3 py-2.5 text-sm outline-none transition placeholder:text-muted/70 focus:border-messenger focus:ring-4 focus:ring-messenger/10 disabled:bg-paper";
+export const input = "min-h-11 w-full rounded-xl border border-line bg-surface px-3 py-2.5 text-sm outline-none transition placeholder:text-muted/70 focus:border-messenger focus:ring-4 focus:ring-messenger/10 disabled:bg-paper";
 
 export const btn = {
-  primary: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 bg-ink px-4 py-2 text-sm font-semibold text-white transition hover:bg-ink/85 disabled:opacity-40 ${ring}`,
-  secondary: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 border border-line bg-white px-4 py-2 text-sm font-medium text-ink transition hover:bg-paper disabled:opacity-40 ${ring}`,
+  primary: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 bg-ink px-4 py-2 text-sm font-semibold text-on-ink transition hover:bg-ink/85 disabled:opacity-40 ${ring}`,
+  secondary: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 border border-line bg-surface px-4 py-2 text-sm font-medium text-ink transition hover:bg-paper disabled:opacity-40 ${ring}`,
   ghost: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 px-3 py-2 text-sm font-medium text-muted transition hover:bg-paper hover:text-ink disabled:opacity-40 ${ring}`,
-  danger: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 border border-rose-200 bg-white px-4 py-2 text-sm font-medium text-rose-600 transition hover:bg-rose-50 disabled:opacity-40 ${ring}`,
+  danger: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 border border-rose-200 bg-surface px-4 py-2 text-sm font-medium text-rose-600 transition hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-400 dark:hover:bg-rose-500/15 disabled:opacity-40 ${ring}`,
   dangerSolid: `inline-flex min-h-11 items-center justify-center gap-2 rounded-xl sm:min-h-10 bg-rose-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-rose-700 disabled:opacity-40 ${ring}`,
 };
 
-export const card = "rounded-2xl border border-line bg-white shadow-sm";
+export const card = "rounded-2xl border border-line bg-surface shadow-sm";
 
 /** green: working · amber: needs attention · red: not working · gray: not set up. */
 export type Tone = "ok" | "warn" | "bad" | "off";
 
 export const TONE: Record<Tone, { dot: string; pill: string; label: Entry }> = {
-  ok: { dot: "bg-emerald-500", pill: "bg-emerald-50 text-emerald-700 ring-emerald-600/15", label: admin.toneOk },
-  warn: { dot: "bg-amber-500", pill: "bg-amber-50 text-amber-800 ring-amber-600/20", label: admin.toneWarn },
-  bad: { dot: "bg-rose-500", pill: "bg-rose-50 text-rose-700 ring-rose-600/15", label: admin.toneBad },
-  off: { dot: "bg-gray-300", pill: "bg-gray-50 text-gray-600 ring-gray-400/25", label: admin.toneOff },
+  ok: { dot: "bg-emerald-500", pill: "bg-emerald-50 text-emerald-700 ring-emerald-600/15 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/20", label: admin.toneOk },
+  warn: { dot: "bg-amber-500", pill: "bg-amber-50 text-amber-800 ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/20", label: admin.toneWarn },
+  bad: { dot: "bg-rose-500", pill: "bg-rose-50 text-rose-700 ring-rose-600/15 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/20", label: admin.toneBad },
+  off: { dot: "bg-gray-300 dark:bg-gray-600", pill: "bg-gray-50 text-gray-600 ring-gray-400/25 dark:bg-white/5 dark:text-muted dark:ring-white/10", label: admin.toneOff },
 };
 
 /** A coloured dot that always comes with words (color is never the only signal). */
@@ -233,7 +233,7 @@ export function Dot({ tone, className = "" }: { tone: Tone; className?: string }
 export function Notice({ ok, children, onClose }: { ok: boolean; children: React.ReactNode; onClose?: () => void }) {
   const t = useT();
   return (
-    <div role={ok ? "status" : "alert"} className={`flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-sm ${ok ? "bg-emerald-50 text-emerald-800" : "bg-rose-50 text-rose-700"}`}>
+    <div role={ok ? "status" : "alert"} className={`flex items-start gap-2 rounded-xl px-3.5 py-2.5 text-sm ${ok ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300" : "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"}`}>
       <Icon d={ok ? paths.check : paths.alert} className="mt-0.5 size-4 shrink-0" />
       <span className="min-w-0 flex-1">{children}</span>
       {onClose && (
@@ -247,7 +247,7 @@ export function Notice({ ok, children, onClose }: { ok: boolean; children: React
 
 /** Grey placeholder bars while something loads. */
 export function Skeleton({ className = "" }: { className?: string }) {
-  return <span className={`block animate-pulse rounded-md bg-gray-200/80 ${className}`} aria-hidden />;
+  return <span className={`block animate-pulse rounded-md bg-gray-200/80 dark:bg-white/10 ${className}`} aria-hidden />;
 }
 
 /** "Loading…", or why it couldn't load with a way to try again. */
@@ -267,7 +267,7 @@ export function LoadState({ error, onRetry, rows = 3 }: { error: string | null; 
 export function ErrorLine({ error, onRetry }: { error: string; onRetry: () => void }) {
   const t = useT();
   return (
-    <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700">
+    <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
       <Icon d={paths.alert} className="size-4 shrink-0" />
       <span className="min-w-0 flex-1">{error}</span>
       <button type="button" onClick={onRetry} className={`-mx-2 inline-flex min-h-11 items-center rounded-lg px-2 font-semibold underline underline-offset-2 sm:min-h-0 ${ring}`}>{t(common.tryAgain)}</button>

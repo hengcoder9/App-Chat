@@ -267,10 +267,10 @@ export function Composer({
   const canSend = !busy && (Boolean(text.trim()) || Boolean(file));
 
   return (
-    <footer className="pb-bar border-t border-line bg-white px-2 pt-2 sm:px-4 sm:pt-3">
+    <footer className="pb-bar border-t border-line bg-surface px-2 pt-2 sm:px-4 sm:pt-3">
       <div>
       {error && (
-        <div role="alert" className="mb-2 flex items-start gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
+        <div role="alert" className="mb-2 flex items-start gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
           <span className="flex-1">{error}</span>
           <button onClick={() => setError(null)} aria-label={t(inbox.dismiss)} className="opacity-70 hover:opacity-100"><Icon d={paths.close} className="size-3.5" /></button>
         </div>
@@ -282,7 +282,7 @@ export function Composer({
             // eslint-disable-next-line @next/next/no-img-element
             <img src={preview} alt="" className="size-12 shrink-0 rounded-lg object-cover" />
           ) : (
-            <span className="grid size-12 shrink-0 place-items-center rounded-lg bg-white text-muted"><Icon d={paths.file} /></span>
+            <span className="grid size-12 shrink-0 place-items-center rounded-lg bg-surface text-muted"><Icon d={paths.file} /></span>
           )}
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-medium">{voice?.file === file ? t(inbox.voiceNotSent) : file.name}</div>
@@ -291,7 +291,7 @@ export function Composer({
             </div>
           </div>
           {!busy && (
-            <button onClick={() => { setFile(null); setVoice(null); }} aria-label={t(inbox.removeFile)} className="rounded-lg p-1.5 text-muted hover:bg-white hover:text-ink"><Icon d={paths.close} className="size-4" /></button>
+            <button onClick={() => { setFile(null); setVoice(null); }} aria-label={t(inbox.removeFile)} className="rounded-lg p-1.5 text-muted hover:bg-surface hover:text-ink"><Icon d={paths.close} className="size-4" /></button>
           )}
         </div>
       )}
@@ -304,13 +304,13 @@ export function Composer({
 
       <div className="flex items-end gap-2">
         {rec ? (
-          <div className="flex h-11 flex-1 items-center gap-3 rounded-2xl bg-rose-50 px-3">
-            <button onClick={() => void finishRecording(false)} aria-label={t(inbox.cancelRecording)} title={t(common.cancel)} className="rounded-lg p-1.5 text-rose-600 hover:bg-rose-100">
+          <div className="flex h-11 flex-1 items-center gap-3 rounded-2xl bg-rose-50 px-3 dark:bg-rose-500/15">
+            <button onClick={() => void finishRecording(false)} aria-label={t(inbox.cancelRecording)} title={t(common.cancel)} className="rounded-lg p-1.5 text-rose-600 hover:bg-rose-100 dark:text-rose-400 dark:hover:bg-rose-500/20">
               <Icon d={paths.trash} className="size-5" />
             </button>
             <span className="size-2.5 animate-pulse rounded-full bg-rose-500" />
-            <span className="font-mono text-sm text-rose-700 tabular-nums">{formatDuration(elapsed)}</span>
-            <span className="truncate text-xs text-rose-700/80">{t(inbox.recordingHint)}</span>
+            <span className="font-mono text-sm text-rose-700 tabular-nums dark:text-rose-300">{formatDuration(elapsed)}</span>
+            <span className="truncate text-xs text-rose-700/80 dark:text-rose-300/80">{t(inbox.recordingHint)}</span>
           </div>
         ) : (
           <>

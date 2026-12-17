@@ -26,7 +26,7 @@ const GROUPS: { id: Setting["group"]; title: Entry; desc: Entry; icon: React.Rea
   { id: "telegram-account", title: A.grpTgAccountTitle, desc: A.grpTgAccountDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-telegram text-white"><TelegramIcon className="size-5" /></span>, test: "telegram-account", required: ["TELEGRAM_API_ID", "TELEGRAM_API_HASH"] },
   { id: "facebook", title: A.grpFacebookTitle, desc: A.grpFacebookDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-messenger text-white"><MessengerIcon className="size-5" /></span>, test: "facebook", required: ["MESSENGER_APP_ID", "MESSENGER_APP_SECRET"] },
   { id: "telegram-bot", title: A.grpTgBotTitle, desc: A.grpTgBotDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-telegram/15 text-telegram"><TelegramIcon className="size-5" /></span>, test: "telegram-bot", required: ["TELEGRAM_BOT_TOKEN"] },
-  { id: "app", title: A.grpAppTitle, desc: A.grpAppDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-ink text-white"><Icon d={paths.settings} className="size-5" /></span> },
+  { id: "app", title: A.grpAppTitle, desc: A.grpAppDesc, icon: <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-ink text-on-ink"><Icon d={paths.settings} className="size-5" /></span> },
 ];
 
 /** AnajakPay's keys: shown in Admin → Billing rather than here. */
@@ -91,7 +91,7 @@ export function Connections({ onChanged, billing }: { onChanged: () => void; bil
           </>
         }
       />
-      <p className="mb-5 flex items-start gap-2 rounded-xl bg-white px-3.5 py-2.5 text-sm text-muted ring-1 ring-line">
+      <p className="mb-5 flex items-start gap-2 rounded-xl bg-surface px-3.5 py-2.5 text-sm text-muted ring-1 ring-line">
         <Icon d={paths.key} className="mt-0.5 size-4 shrink-0" />
         <span>
           {t(A.appKeysNote)}{" "}
@@ -216,7 +216,7 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
                     onChange={(e) => setDraft((d) => ({ ...d, [s.key]: e.target.value }))}
                   />
                 )}
-                <p id={helpId} className={`mt-1.5 text-xs break-words ${errors[s.key] ? "font-medium text-rose-600" : "text-muted"}`}>{errors[s.key] ?? (text ? t(text.help) : s.help)}</p>
+                <p id={helpId} className={`mt-1.5 text-xs break-words ${errors[s.key] ? "font-medium text-rose-600 dark:text-rose-400" : "text-muted"}`}>{errors[s.key] ?? (text ? t(text.help) : s.help)}</p>
               </div>
             );
           })}
@@ -225,7 +225,7 @@ function GroupCard({ group, settings, onSaved, onTested }: { group: (typeof GROU
         <div className="flex flex-col gap-3 border-t border-line bg-paper/60 px-4 py-3 sm:flex-row sm:items-center sm:px-5">
           <div className="min-w-0 flex-1" aria-live="polite">
             {msg ? (
-              <p className={`flex items-start gap-1.5 text-sm break-words ${msg.ok ? "text-emerald-700" : "text-rose-600"}`}>
+              <p className={`flex items-start gap-1.5 text-sm break-words ${msg.ok ? "text-emerald-700 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}`}>
                 <Icon d={msg.ok ? paths.check : paths.alert} className="mt-0.5 size-4 shrink-0" />
                 {msg.text}
               </p>
@@ -277,7 +277,7 @@ function SourceTag({ s, label, disabled, onClear }: { s: Setting; label: string;
         aria-label={t(A.resetAria, { label })}
         className={`group -mx-1.5 inline-flex min-h-11 items-center rounded-lg px-1.5 disabled:opacity-50 sm:min-h-0 ${ring}`}
       >
-        <span className="rounded-md bg-messenger/10 px-1.5 py-0.5 text-[11px] font-medium text-messenger transition group-hover:bg-rose-50 group-hover:text-rose-600">{t(A.savedReset)}</span>
+        <span className="rounded-md bg-messenger/10 px-1.5 py-0.5 text-[11px] font-medium text-messenger transition group-hover:bg-rose-50 group-hover:text-rose-600 dark:group-hover:bg-rose-500/15 dark:group-hover:text-rose-400">{t(A.savedReset)}</span>
       </button>
     );
   return null;
