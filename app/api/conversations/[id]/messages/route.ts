@@ -2,8 +2,9 @@ import { requireActiveUser } from "@/lib/billing";
 import { deleteFile, readFile, usingBlob } from "@/lib/files";
 import { webmOpusToOgg } from "@/lib/ogg";
 import { canSee, notFound } from "@/lib/ownership";
-import { loadHistory, telegramMediaUrl } from "@/lib/platforms/telegram-user";
-import { sendToConversation } from "@/lib/send";
+import { loadHistory, stickerInfo, telegramMediaUrl } from "@/lib/platforms/telegram-user";
+import { sendToConversation, type OutgoingSticker } from "@/lib/send";
+import { parseDocId } from "@/lib/tg-media";
 import { MAIN, accountOf } from "@/lib/tg-accounts";
 import { getConversation, listMessages } from "@/lib/store";
 import { INCOMING_PATH, MAX_UPLOAD_BYTES, cleanFileName, type OutgoingFile } from "@/lib/uploads";
@@ -11,7 +12,7 @@ import type { Message } from "@/lib/types";
 import { tr, type Lang } from "@/lib/i18n";
 import { getLang } from "@/lib/i18n/server-lang";
 import { inbox } from "@/lib/i18n/inbox";
-import { trPlatform } from "@/lib/i18n/platform";
+import { platform, trPlatform } from "@/lib/i18n/platform";
 
 export const dynamic = "force-dynamic";
 // Sending a large file to Telegram or Facebook can take a while (waiting for the Telegram connection,
@@ -102,7 +103,9 @@ function clientIdOf(v: unknown): string | undefined {
  * - JSON { text, upload: { pathname, name, mime, size, voice?, duration?, width?, height? } } for a file
  *   the browser uploaded to Blob storage first (on Vercel);
  * - multipart form data with text (caption, optional), file, and for recorded voice messages
- *   voice=1 and duration (seconds); also width/height for videos (on one machine).
+ *   voice=1 and duration (seconds); also width/height for videos (on one machine);
+ * - JSON { sticker: { id } } for a sticker from the composer's picker (your Telegram accounts' chats only; the id is
+ *   a document id the account's picker listed).
  * Each may carry clientId (the browser's placeholder id; a field in the form): a retry with the same
  * clientId answers with the message sent the first time instead of sending it again.
  * Answers { message, conversation }, or { error }.
@@ -143,9 +146,18 @@ export async function POST(req: Request, ctx: Ctx) {
     return send(lang, id, auth.id, text, file, clientIdOf(form.get("clientId")));
   }
 
-  const b = (await req.json().catch(() => ({}))) as { text?: unknown; upload?: unknown; clientId?: unknown };
+  const b = (await req.json().catch(() => ({}))) as { text?: unknown; upload?: unknown; clientId?: unknown; sticker?: unknown };
   const text = typeof b.text === "string" ? b.text.trim() : "";
   const clientId = clientIdOf(b.clientId);
+  if (b.sticker !== undefined && b.sticker !== null) {
+    if (conv.platform !== "telegram" || conv.source !== "user" || conv.demo) return bad(tr(lang, inbox.srv_stickersTelegramOnly));
+    const raw = (b.sticker as { id?: unknown } | null)?.id;
+    const docId = parseDocId(typeof raw === "string" ? raw : null);
+    if (!docId || text || b.upload) return bad(tr(lang, inbox.srv_stickerBad));
+    const info = await stickerInfo(accountOf(conv), docId);
+    if (!info) return bad(tr(lang, platform.tgStickerGone));
+    return send(lang, id, auth.id, "", undefined, clientId, { id: docId, ...info });
+  }
   if (b.upload === undefined || b.upload === null) return send(lang, id, auth.id, text, undefined, clientId);
 
   if (!usingBlob()) return bad(tr(lang, inbox.srv_useMessageForm));
@@ -167,12 +179,12 @@ export async function POST(req: Request, ctx: Ctx) {
 }
 
 /** `by`: the app user sending (recorded on a sent file, see /api/files/[id]). */
-async function send(lang: Lang, id: string, by: string, text: string, file?: OutgoingFile, clientId?: string): Promise<Response> {
-  if (!text && !file) return bad(tr(lang, inbox.srv_messageEmpty));
+async function send(lang: Lang, id: string, by: string, text: string, file?: OutgoingFile, clientId?: string, sticker?: OutgoingSticker): Promise<Response> {
+  if (!text && !file && !sticker) return bad(tr(lang, inbox.srv_messageEmpty));
   if (text.length > 4000) return bad(tr(lang, inbox.srv_messageTooLong));
   if (file && text.length > 1024) return bad(tr(lang, inbox.srv_captionTooLong));
   try {
-    return Response.json(await sendToConversation(id, text, file, { clientId, by }));
+    return Response.json(await sendToConversation(id, text, file, { clientId, by, sticker }));
   } catch (e) {
     const msg = (e as Error).message;
     // The two errors of lib/send.ts the status depends on are translated here; known platform errors by trPlatform.

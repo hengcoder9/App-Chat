@@ -141,6 +141,39 @@ export const inbox = {
     km: "Messenger អនុញ្ញាតឱ្យឆ្លើយតបបានតែក្នុងរយៈពេល 24 ម៉ោង គិតពីសារចុងក្រោយរបស់អតិថិជន",
   },
 
+  // Emoji and sticker picker (components/EmojiPicker.tsx)
+  emojiButton: { en: "Emoji", km: "អេម៉ូជី" },
+  emojiAndStickersButton: { en: "Emoji and stickers", km: "អេម៉ូជី និងស្ទីគ័រ" },
+  pickerTabEmoji: { en: "Emoji", km: "អេម៉ូជី" },
+  pickerTabStickers: { en: "Stickers", km: "ស្ទីគ័រ" },
+  emojiCategories: { en: "Emoji categories", km: "ប្រភេទអេម៉ូជី" },
+  emojiRecent: { en: "Recently used", km: "បានប្រើថ្មីៗ" },
+  emojiSmileys: { en: "Smileys & people", km: "មុខញញឹម និងមនុស្ស" },
+  emojiHands: { en: "Hands & gestures", km: "ដៃ និងកាយវិការ" },
+  emojiSymbols: { en: "Hearts & symbols", km: "បេះដូង និងនិមិត្តសញ្ញា" },
+  emojiNature: { en: "Animals & nature", km: "សត្វ និងធម្មជាតិ" },
+  emojiFood: { en: "Food & drink", km: "អាហារ និងភេសជ្ជៈ" },
+  emojiActivities: { en: "Activities", km: "សកម្មភាព" },
+  emojiTravel: { en: "Travel & places", km: "ការធ្វើដំណើរ និងទីកន្លែង" },
+  emojiObjects: { en: "Objects", km: "វត្ថុ" },
+  stickersLoading: { en: "Loading your stickers…", km: "កំពុងផ្ទុកស្ទីគ័ររបស់អ្នក…" },
+  stickersError: { en: "Couldn't load your stickers.", km: "មិនអាចផ្ទុកស្ទីគ័ររបស់អ្នកបានទេ។" },
+  stickersEmpty: {
+    en: "No stickers yet. Add sticker sets in the Telegram app, and they'll show here.",
+    km: "មិនទាន់មានស្ទីគ័រនៅឡើយទេ។ សូមបន្ថែមកញ្ចប់ស្ទីគ័រនៅក្នុងកម្មវិធី Telegram ហើយវានឹងបង្ហាញនៅទីនេះ។",
+  },
+  stickersRecent: { en: "Recent", km: "ថ្មីៗ" },
+  stickersFavorites: { en: "Favorites", km: "ចំណូលចិត្ត" },
+  sendStickerLabel: { en: "Send sticker {emoji}", km: "ផ្ញើស្ទីគ័រ {emoji}" },
+  stickerWaitTooLong: {
+    en: "The sticker wasn't sent: the previous message is still sending. Pick it again in a moment.",
+    km: "ស្ទីគ័រមិនត្រូវបានផ្ញើទេ៖ សារមុននៅតែកំពុងផ្ញើ។ សូមជ្រើសរើសវាម្តងទៀតបន្តិចទៀត។",
+  },
+  unconfirmedSticker: {
+    en: "The server didn't confirm the sticker. Check the chat before sending it again: it may have gone through.",
+    km: "ម៉ាស៊ីនមេមិនបានបញ្ជាក់ស្ទីគ័រនេះទេ។ សូមពិនិត្យការសន្ទនាមុននឹងផ្ញើម្តងទៀត៖ វាប្រហែលជាបានផ្ញើចេញហើយ។",
+  },
+
   // Attachments
   attachment: { en: "Attachment", km: "ឯកសារភ្ជាប់" },
   couldntLoad: { en: "(couldn't load)", km: "(មិនអាចផ្ទុកបាន)" },
@@ -186,5 +219,10 @@ export const inbox = {
     en: "This browser recorded audio in a format that can't be sent. Try Chrome, Edge or Firefox.",
     km: "កម្មវិធីរុករកនេះបានថតសំឡេងជាទម្រង់ដែលមិនអាចផ្ញើបាន។ សូមសាក Chrome, Edge ឬ Firefox។",
   },
+  srv_stickersTelegramOnly: {
+    en: "Stickers can only be sent in chats of your Telegram accounts.",
+    km: "ស្ទីគ័រអាចផ្ញើបានតែក្នុងការសន្ទនានៃគណនី Telegram របស់អ្នកប៉ុណ្ណោះ។",
+  },
+  srv_stickerBad: { en: "That sticker couldn't be read. Pick it again.", km: "មិនអាចអានស្ទីគ័រនោះបានទេ។ សូមជ្រើសរើសវាម្តងទៀត។" },
   srv_uploadOnlyForSending: { en: "Files can only be uploaded for sending.", km: "អាចផ្ទុកឯកសារឡើងបានសម្រាប់តែការផ្ញើប៉ុណ្ណោះ។" },
 } as const;

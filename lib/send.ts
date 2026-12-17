@@ -5,13 +5,20 @@ import { scheduleDemoReply } from "./demo";
 import { addMessage, getConversation, kvDel, kvIncr, listMessages, updateConversation, updateMessage } from "./store";
 import { previewText } from "./ingest";
 import { markSeenMessenger, sendMessenger, sendMessengerFile } from "./platforms/messenger";
-import { markReadTelegramUser, sendTelegramUser, sendTelegramUserFile } from "./platforms/telegram-user";
+import { markReadTelegramUser, sendTelegramUser, sendTelegramUserFile, sendTelegramUserSticker, sentStickerAttachment } from "./platforms/telegram-user";
 import { sendTelegram, sendTelegramFile } from "./platforms/telegram";
 import { saveUpload, type OutgoingFile } from "./uploads";
 import type { Conversation, Message } from "./types";
 import { accountOf } from "./tg-accounts";
 
 type WithClientId = Message & { clientId?: string };
+
+/** A sticker to send from a Telegram account chat (the picker's document id; type and emoji for the chat to show). */
+export interface OutgoingSticker {
+  id: string;
+  mime?: string;
+  emoji?: string;
+}
 
 /** A message this browser already sent with that placeholder id (a retry after a lost answer). */
 async function sentBefore(conversationId: string, clientId: string): Promise<Message | undefined> {
@@ -20,6 +27,7 @@ async function sentBefore(conversationId: string, clientId: string): Promise<Mes
 
 /**
  * Sends a reply (text, and optionally one file / voice message) through the conversation's platform.
+ * `opts.sticker`: a sticker instead (no text or file; your Telegram accounts' chats only).
  * Returns the stored message (sent or failed) and the conversation as it is now.
  * `clientId` (the browser's placeholder id) makes a retry return the first message instead of sending twice.
  */
@@ -27,11 +35,13 @@ export async function sendToConversation(
   conversationId: string,
   text: string,
   file?: OutgoingFile,
-  opts: { clientId?: string; by?: string } = {},
+  opts: { clientId?: string; by?: string; sticker?: OutgoingSticker } = {},
 ): Promise<{ message: Message; conversation: Conversation }> {
   const conv = await getConversation(conversationId);
   if (!conv) throw new Error("Conversation not found");
-  const { clientId, by } = opts;
+  const { clientId, by, sticker } = opts;
+  // The route checks this first (and answers in the reader's language); only Telegram accounts can send stickers.
+  if (sticker && (conv.platform !== "telegram" || conv.source !== "user" || conv.demo || text || file)) throw new Error("Stickers can only be sent alone, in Telegram account chats.");
 
   // Messenger has no captions: the file and the text are two messages there, so they are two here too
   // (each gets its own id and echo, and a failed text doesn't mark the delivered file as failed).
@@ -52,7 +62,7 @@ export async function sendToConversation(
   let shown: Conversation | undefined;
   try {
     // Keep a copy, so the chat can show what was sent (and play / open it).
-    const attachments = file ? [await saveUpload(file, { conversationId, by })] : undefined;
+    const attachments = file ? [await saveUpload(file, { conversationId, by })] : sticker ? [sentStickerAttachment(accountOf(conv), sticker)] : undefined;
     message = {
       id: randomUUID(),
       conversationId,
@@ -82,6 +92,8 @@ export async function sendToConversation(
     if (conv.demo) {
       externalId = `demo-${message.id}`;
       scheduleDemoReply(conv.id);
+    } else if (sticker) {
+      externalId = await sendTelegramUserSticker(accountOf(conv), conv.externalId, sticker.id);
     } else if (file && conv.platform === "telegram") {
       externalId = conv.source === "user" ? await sendTelegramUserFile(accountOf(conv), conv.externalId, file, text) : await sendTelegramFile(conv.externalId, file, text);
     } else if (file) {
@@ -92,6 +104,8 @@ export async function sendToConversation(
       externalId = await sendMessenger(conv.externalId, text, conv.accountId);
     }
     patch = { status: "sent", externalId };
+    // A sent sticker's file is the message's from now on (the same stored copy), as for stickers received.
+    if (sticker) patch.attachments = [sentStickerAttachment(accountOf(conv), sticker, externalId)];
   } catch (e) {
     patch = { status: "failed", error: (e as Error).message };
   }

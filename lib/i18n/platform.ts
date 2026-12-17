@@ -70,6 +70,14 @@ export const platform = {
     en: "Telegram doesn't let this account message that person yet. Open the chat once in the Telegram app, then try again.",
     km: "Telegram មិនទាន់អនុញ្ញាតឱ្យគណនីនេះផ្ញើសារទៅអ្នកនោះនៅឡើយទេ។ សូមបើកការសន្ទនានេះម្តងក្នុងកម្មវិធី Telegram រួចសាកម្តងទៀត។",
   },
+  tgStickerGone: {
+    en: "This sticker can't be sent anymore. Open the stickers again and pick another one.",
+    km: "ស្ទីគ័រនេះមិនអាចផ្ញើបានទៀតទេ។ សូមបើកស្ទីគ័រម្តងទៀត ហើយជ្រើសរើសមួយផ្សេង។",
+  },
+  tgStickerNoId: {
+    en: "Telegram didn't say which message the sticker became.",
+    km: "Telegram មិនបានប្រាប់ថាស្ទីគ័រនេះបានក្លាយជាសារមួយណាទេ។",
+  },
   tgSessionDuplicated: {
     en: "Telegram ended this app's session because it was used from two places at once. Sign in again.",
     km: "Telegram បានបញ្ចប់ការចូលរបស់កម្មវិធីនេះ ព្រោះវាត្រូវបានប្រើពីកន្លែងពីរក្នុងពេលតែមួយ។ សូមចូលម្តងទៀត។",

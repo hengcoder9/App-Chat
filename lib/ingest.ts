@@ -25,7 +25,24 @@ function sameMedia(mine?: Attachment[], echo?: Attachment[]) {
   const a = mine?.[0];
   const b = echo?.[0];
   if (!a || !b) return !a && !b;
+  // Two stickers sent close together: each echo goes to the bubble of the same sticker, not just the first one.
+  if (a.kind === "sticker" && b.kind === "sticker") {
+    const x = stickerDocId(a.url);
+    const y = stickerDocId(b.url);
+    if (x && y) return x === y;
+  }
   return a.kind === b.kind || a.mime === "image/gif";
+}
+
+/**
+ * The Telegram document id in a sticker's link: "&sticker=<id>" on a message's file, "id=<id>" on the picker's
+ * copy (/api/telegram/stickers/file). Undefined for other links (e.g. Messenger's stickers).
+ */
+function stickerDocId(url?: string): string | undefined {
+  if (!url) return undefined;
+  const s = /[?&]sticker=(-?\d+)/.exec(url);
+  if (s) return s[1];
+  return url.startsWith("/api/telegram/stickers/file?") ? /[?&]id=(-?\d+)/.exec(url)?.[1] : undefined;
 }
 
 export interface IncomingInput {

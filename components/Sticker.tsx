@@ -29,45 +29,60 @@ function kindOfMime(mime?: string | null): Kind | null {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Files fetched here (Lottie, or of unknown type), shared by every sticker/emoji showing the same one; the least
- * recently used go once they add up to more than MAX_BYTES.
+ * Files fetched here (Lottie, of unknown type, or a Telegram sticker), shared by every sticker/emoji showing the same
+ * one; the least recently used go once they add up to more than MAX_BYTES. Keyed by link, except Telegram stickers:
+ * by their document id (fileKey), so one sticker under several links (the picker's copy, then the sent message's
+ * file) is fetched once.
  */
 const files = new Map<string, Promise<Loaded>>();
+/** The ones fetched already, so a sticker shown again (e.g. a sent one, once saved) starts from them at once. */
+const settled = new Map<string, Loaded>();
 const fileBytes = new Map<string, number>();
 let totalBytes = 0;
 const MAX_BYTES = 24 * 1024 * 1024;
 
 const bytesOf = (l: Loaded) => (l.kind === "lottie" ? l.text.length * 2 : (l.blob?.size ?? 0));
 
-function forget(src: string) {
-  files.delete(src);
-  totalBytes -= fileBytes.get(src) ?? 0;
-  fileBytes.delete(src);
+/**
+ * A Telegram sticker's cache key by its document id ("&sticker=<id>" on a message's file, "id=<id>" on the picker's
+ * copy: both are the same stored file), or null for any other link.
+ */
+function stickerKey(src: string): string | null {
+  const m = /^\/api\/telegram\/media\?(?:.*&)?sticker=(-?\d+)/.exec(src) ?? /^\/api\/telegram\/stickers\/file\?(?:.*&)?id=(-?\d+)/.exec(src);
+  return m ? `tg-sticker:${m[1]}` : null;
 }
 
-function load(src: string, known: Kind | null): Promise<Loaded> {
-  const had = files.get(src);
+function forget(key: string) {
+  files.delete(key);
+  settled.delete(key);
+  totalBytes -= fileBytes.get(key) ?? 0;
+  fileBytes.delete(key);
+}
+
+function load(src: string, known: Kind | null, key = src): Promise<Loaded> {
+  const had = files.get(key);
   if (had) {
     // Most recently used last.
-    files.delete(src);
-    files.set(src, had);
+    files.delete(key);
+    files.set(key, had);
     return had;
   }
   const p = fetchFile(src, known);
-  files.set(src, p);
+  files.set(key, p);
   p.then(
     (l) => {
-      if (files.get(src) !== p) return;
+      if (files.get(key) !== p) return;
+      settled.set(key, l);
       const n = bytesOf(l);
-      fileBytes.set(src, n);
+      fileBytes.set(key, n);
       totalBytes += n;
       for (const k of [...files.keys()]) {
-        if (totalBytes <= MAX_BYTES || k === src) break;
+        if (totalBytes <= MAX_BYTES || k === key) break;
         forget(k);
       }
     },
     // A failure isn't kept: the next time it's shown tries again.
-    () => files.get(src) === p && forget(src),
+    () => files.get(key) === p && forget(key),
   );
   return p;
 }
@@ -96,7 +111,8 @@ async function fetchFile(src: string, known: Kind | null): Promise<Loaded> {
 
 /* Shared IntersectionObservers: one per scroller and margin, not three per sticker. */
 type Watcher = (e: IntersectionObserverEntry) => void;
-type Shared = { io: IntersectionObserver; watchers: Map<Element, Watcher> };
+// Several watchers per element: a picker thumbnail watches the same margin twice (load + release).
+type Shared = { io: IntersectionObserver; watchers: Map<Element, Set<Watcher>> };
 const observers = new WeakMap<object, Map<string, Shared>>();
 
 /**
@@ -110,23 +126,35 @@ function watch(el: Element, margin: string, cb: Watcher): () => void {
   if (!byMargin) observers.set(k, (byMargin = new Map()));
   let o = byMargin.get(margin);
   if (!o) {
-    const watchers = new Map<Element, Watcher>();
-    const io = new IntersectionObserver((entries) => entries.forEach((e) => watchers.get(e.target)?.(e)), { root, rootMargin: margin });
+    const watchers = new Map<Element, Set<Watcher>>();
+    const io = new IntersectionObserver((entries) => entries.forEach((e) => watchers.get(e.target)?.forEach((w) => w(e))), { root, rootMargin: margin });
     o = { io, watchers };
     byMargin.set(margin, o);
   }
   const mine = o;
-  mine.watchers.set(el, cb);
-  mine.io.observe(el);
-  return () => {
+  let set = mine.watchers.get(el);
+  if (!set) {
+    mine.watchers.set(el, (set = new Set()));
+    mine.io.observe(el);
+  } else {
+    // Already observed: a new watcher needs the current state too, which only a fresh observe() reports.
     mine.io.unobserve(el);
-    mine.watchers.delete(el);
+    mine.io.observe(el);
+  }
+  set.add(cb);
+  return () => {
+    const s = mine.watchers.get(el);
+    s?.delete(cb);
+    if (!s?.size) {
+      mine.io.unobserve(el);
+      mine.watchers.delete(el);
+    }
   };
 }
 
 /** Loading starts this close to the screen… */
 const NEAR = "150px 0px";
-/** …and the player is let go once it's farther than this for RELEASE_MS. */
+/** …and the player is let go once it's farther than this for RELEASE_MS (a picker's thumbnail: than NEAR). */
 const KEEP = "800px 0px";
 const RELEASE_MS = 1500;
 
@@ -169,6 +197,7 @@ export default function Sticker({
   fallback,
   className = "",
   keepFallback = false,
+  thumb = false,
 }: {
   src: string;
   /** The file's type when known; else Telegram links are fetched to find out, other links are images. */
@@ -182,16 +211,24 @@ export default function Sticker({
   className?: string;
   /** Keep the fallback in the page (invisible) once it's shown, so copying the text keeps it (custom emoji). */
   keepFallback?: boolean;
+  /**
+   * A thumbnail in a picker (many at once, small): kept only while near the view, and still on its first frame
+   * except while the pointer is on it.
+   */
+  thumb?: boolean;
 }) {
   const box = useRef<HTMLSpanElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const lottieBox = useRef<HTMLSpanElement>(null);
   const anim = useRef<AnimationItem | null>(null);
   const reduced = useReducedMotion();
-  // Near the screen (or was, a moment ago): load and keep its player.
-  const [active, setActive] = useState(false);
+  const shareKey = stickerKey(src);
+  // Near the screen (or was, a moment ago): load and keep its player. A Telegram sticker fetched already (shown
+  // again, e.g. a sent one once it's saved) starts from that copy, without a moment of its fallback.
+  const [active, setActive] = useState(() => shareKey !== null && settled.has(shareKey));
   const [visible, setVisible] = useState(false);
-  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [loaded, setLoaded] = useState<Loaded | null>(() => (shareKey !== null ? (settled.get(shareKey) ?? null) : null));
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -219,7 +256,7 @@ export default function Sticker({
         stay();
         setActive(true);
       }),
-      watch(el, KEEP, (e) => {
+      watch(el, thumb ? NEAR : KEEP, (e) => {
         if (e.isIntersecting) stay();
         else timer ??= setTimeout(() => {
           timer = undefined;
@@ -232,7 +269,7 @@ export default function Sticker({
       stay();
       undo.forEach((f) => f());
     };
-  }, [failed]);
+  }, [failed, thumb]);
 
   useEffect(() => {
     if (!active) {
@@ -242,12 +279,14 @@ export default function Sticker({
       return;
     }
     let off = false;
-    if (known === "image" || known === "video") {
+    // A Telegram sticker is fetched (once) into memory even when its type is known: the same file may come under
+    // another link later (see stickerKey).
+    if ((known === "image" || known === "video") && !shareKey) {
       if (known === "video" && !webmOk()) setFailed(true);
       else setLoaded({ kind: known });
       return;
     }
-    load(src, known).then(
+    load(src, known, shareKey ?? src).then(
       (l) => {
         if (off) return;
         if (l.kind === "video" && !webmOk()) setFailed(true);
@@ -258,7 +297,7 @@ export default function Sticker({
     return () => {
       off = true;
     };
-  }, [active, src, known]);
+  }, [active, src, known, shareKey]);
 
   // A fetched image/video is shown from memory.
   useEffect(() => {
@@ -308,14 +347,16 @@ export default function Sticker({
     };
   }, [loaded]);
 
-  // Play while on screen (and motion is welcome); otherwise hold still (with reduced motion: on the first frame).
+  // Play while on screen (and motion is welcome; a thumbnail: while the pointer is on it); otherwise hold still (with
+  // reduced motion, and a thumbnail: on the first frame).
   useEffect(() => {
     if (!ready || failed) return;
-    const play = visible && !reduced;
+    const play = visible && !reduced && (!thumb || hovered);
+    const first = reduced || thumb;
     const a = anim.current;
     if (a) {
       if (play) a.play();
-      else if (reduced) a.goToAndStop(0, true);
+      else if (first) a.goToAndStop(0, true);
       else a.pause();
     }
     const v = video.current;
@@ -323,10 +364,10 @@ export default function Sticker({
       if (play) v.play().catch(() => {});
       else {
         v.pause();
-        if (reduced) v.currentTime = 0;
+        if (first) v.currentTime = 0;
       }
     }
-  }, [ready, failed, visible, reduced]);
+  }, [ready, failed, visible, reduced, thumb, hovered]);
 
   const mediaError = () => {
     if (attempt === 0) {
@@ -355,7 +396,7 @@ export default function Sticker({
           muted
           loop
           playsInline
-          autoPlay={!reduced}
+          autoPlay={!reduced && !thumb}
           preload="auto"
           aria-hidden
           onLoadedData={() => setReady(true)}
@@ -384,7 +425,14 @@ export default function Sticker({
   })();
 
   return (
-    <span ref={box} role="img" aria-label={alt} className={`relative shrink-0 ${className}`}>
+    <span
+      ref={box}
+      role="img"
+      aria-label={alt}
+      onPointerEnter={thumb ? (e) => e.pointerType === "mouse" && setHovered(true) : undefined}
+      onPointerLeave={thumb ? () => setHovered(false) : undefined}
+      className={`relative shrink-0 ${className}`}
+    >
       {preview
         ? waiting && (
             // eslint-disable-next-line @next/next/no-img-element

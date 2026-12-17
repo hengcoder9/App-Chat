@@ -8,6 +8,7 @@ import { SettingsPanel } from "./SettingsPanel";
 import { UserAvatar } from "./UserAvatar";
 import { AttachmentView } from "./Attachments";
 import { Composer, type Outgoing } from "./Composer";
+import { pickerStickerUrl, type StickerPick } from "./EmojiPicker";
 import { useBlockFileDrop } from "./useBlockFileDrop";
 import MessageText from "./MessageText";
 import { MediaViewerProvider, useMediaItems } from "./MediaViewer";
@@ -172,11 +173,11 @@ function mergeMessage(list: Message[], m: Message): Message[] {
     if (m.status === "sending" && list[i].status && list[i].status !== "sending") return list;
     return list.map((x, j) => (j === i ? m : x));
   }
-  if (m.direction === "out" && !m.attachments?.length) {
-    // Our own text, saved by the server: it takes its placeholder's place (by the id we sent, else by text).
+  if (m.direction === "out") {
+    // Our own text (or sticker), saved by the server: it takes its placeholder's place (by the id we sent, else a text by its text).
     const cid = (m as WithClientId).clientId;
     let local = cid ? list.findIndex((x) => x.id === cid) : -1;
-    if (local < 0) local = list.findIndex((x) => isLocal(x) && x.text === m.text);
+    if (local < 0 && !m.attachments?.length) local = list.findIndex((x) => isLocal(x) && !x.attachments?.length && x.text === m.text);
     if (local >= 0) return list.map((x, j) => (j === local ? m : x));
   }
   return [...list, m];
@@ -634,8 +635,43 @@ function InboxMain({ user: initialUser, billing, onAccess }: { user: SessionUser
     return null;
   }
 
-  /** Sends a reply: text right away (with a "sending" bubble), files through Blob storage or the message form. */
+  /**
+   * Sends a sticker from the picker behind a "sending" bubble (your Telegram accounts' chats). Unlike a text, a bubble
+   * that wasn't confirmed isn't kept for "Send again": it goes, and the message box says why (a poll brings the
+   * message if it did go out).
+   */
+  async function sendSticker(conv: Conversation, s: StickerPick): Promise<string | null> {
+    const url = `/api/conversations/${encodeURIComponent(conv.id)}/messages`;
+    const id = `local:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    putMessage({
+      id,
+      conversationId: conv.id,
+      platform: conv.platform,
+      direction: "out",
+      text: "",
+      attachments: [{ kind: "sticker", url: pickerStickerUrl(conv.accountId || "main", s.id), label: `${s.emoji} Sticker`.trim(), mime: s.mime, ...(s.emoji ? { emoji: s.emoji } : {}) }],
+      at: Date.now(),
+      status: "sending",
+    });
+    const res = await postJson(url, { sticker: { id: s.id }, clientId: id }, t);
+    if ("error" in res) {
+      patchLocal(conv.id, id, null);
+      return res.uncertain ? t(inbox.unconfirmedSticker) : res.error;
+    }
+    const saved = res.message;
+    setMessages((st) => {
+      const list = st[conv.id];
+      if (!list?.some((x) => x.id === id)) return st;
+      const swap = saved && !list.some((x) => x.id === saved.id);
+      return { ...st, [conv.id]: swap ? list.map((x) => (x.id === id ? saved : x)) : list.filter((x) => x.id !== id) };
+    });
+    applySent(res);
+    return null;
+  }
+
+  /** Sends a reply: text right away (with a "sending" bubble), stickers likewise, files through Blob storage or the message form. */
   async function send(conv: Conversation, m: Outgoing, onProgress: (p: number) => void): Promise<string | null> {
+    if (m.sticker) return sendSticker(conv, m.sticker);
     if (!m.file) return sendText(conv, m.text);
     const url = `/api/conversations/${encodeURIComponent(conv.id)}/messages`;
     let res: SendResult;
@@ -1207,7 +1243,7 @@ function ChatView({
         })}
       </div>
 
-      <Composer key={c.id} platform={c.platform} demo={c.demo} onSend={onSend} fileRef={addFile} />
+      <Composer key={c.id} platform={c.platform} demo={c.demo} stickerAcct={c.demo ? undefined : emojiAcct} onSend={onSend} fileRef={addFile} />
     </div>
     </MediaViewerProvider>
   );

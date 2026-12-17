@@ -1,5 +1,5 @@
 import { getJson, putFile } from "./files";
-import { downloadCustomEmoji, downloadMessageMedia, TelegramBusyError } from "./platforms/telegram-user";
+import { downloadCustomEmoji, downloadMessageMedia, downloadStickerFile, TelegramBusyError } from "./platforms/telegram-user";
 import { getMeta, kvDel, kvGet, kvSet, setMeta } from "./store";
 import { mediaKey } from "./tg-accounts";
 
@@ -17,6 +17,8 @@ import { mediaKey } from "./tg-accounts";
  * short "storing" marker and wait for the stored copy instead of downloading and writing it again.
  * Stickers asked for with their document id are stored once per sticker (media/tg/stickers/<document id>), shared
  * by every message (and account) that has it; custom emoji in message text likewise (media/tg/emoji/<document id>).
+ * The composer's sticker picker shows (and sends) stickers under that same key, so a sticker is stored once
+ * whether it was received, sent or only seen in the picker (telegramStickerFile).
  */
 
 export type MediaResult =
@@ -296,4 +298,59 @@ async function fetchEmoji(key: string, acct: string, docId: string): Promise<Med
   if (!m || m === "failed") return "unavailable";
   await kvSet(STORING + key, 1, STORING_TTL).catch(() => {});
   return { key, name: m.name, mime: m.mime, data: m.data, stored: store(key, m) };
+}
+
+/* ---------- the sticker picker ---------- */
+
+/**
+ * A sticker's file for the composer's picker, by document id: stored once under media/tg/stickers/<document id> (the
+ * key received and sent stickers use), downloaded the first time with the account's connection and the sticker's
+ * remembered document (see telegramStickers). `docId` must be validated (parseDocId).
+ */
+export function telegramStickerFile(acct: string, docId: string): Promise<MediaResult> {
+  const key = STICKERS + docId;
+  const from = `picker:${acct}`;
+  const running = inflight.get(key);
+  // A download started for a message (or another account) shares its file, but not its "missing"/"busy".
+  if (running && stickerFrom.get(running) !== from) {
+    return running.then((r) => (typeof r === "object" ? r : fetchStickerFile(key, acct, docId)));
+  }
+  const p = shared(key, () => fetchStickerFile(key, acct, docId));
+  if (!running) stickerFrom.set(p, from);
+  return p;
+}
+
+async function fetchStickerFile(key: string, acct: string, docId: string): Promise<MediaResult> {
+  const info = await infoMeta(key);
+  if (info) return { key, ...info };
+  // "No file" is about this account's copy of the sticker (another account may still have it).
+  const noKey = `${NO}${key}@${acct}`;
+  const no = await kvGet<"missing" | "too-large">(noKey);
+  if (no) return no;
+  const soon = await storedSoon([key]);
+  if (soon) return soon;
+
+  let m: Awaited<ReturnType<typeof downloadStickerFile>>;
+  try {
+    m = await downloadStickerFile(acct, docId);
+  } catch (e) {
+    if (e instanceof TelegramBusyError) return "busy";
+    if ((e as { code?: unknown })?.code === 400) {
+      await kvSet(noKey, "missing", NO_TTL);
+      return "missing";
+    }
+    console.error("[telegram account] sticker download failed:", (e as { errorMessage?: string })?.errorMessage ?? (e as Error)?.message);
+    return "unavailable";
+  }
+  // No ref for it (its save may have failed): not remembered, the next request looks again.
+  if (m === "no-ref") return "unavailable";
+  if (m === "too-large" || !m) {
+    const r = m || "missing";
+    await kvSet(noKey, r, NO_TTL);
+    return r;
+  }
+  // Picker thumbnails are served but NOT stored: browsing 20 sets would spend hundreds of Blob writes
+  // (a small monthly budget) on stickers nobody sends. The browser keeps each one for a year; a sticker
+  // that is sent or received is stored then, under this same key, and later picker views reuse it.
+  return { key, name: m.name, mime: m.mime, data: m.data };
 }

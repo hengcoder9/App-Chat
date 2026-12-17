@@ -1914,6 +1914,405 @@ export async function downloadCustomEmoji(acct: string, ids: string[]): Promise<
   );
 }
 
+/* ---------- sticker picker ---------- */
+
+/*
+ * The account's stickers for the composer's picker: recently used, favorites and installed sets (GetRecentStickers,
+ * GetFavedStickers, GetAllStickers, then GetStickerSet per set). The whole answer is kept in kv for STICKER_LIST_TTL
+ * (shared by every instance), so the picker opens at once and Telegram isn't asked each time.
+ * What's needed to download and to send each sticker (StickerRef: id, access hash, file reference, DC, type) is kept
+ * in meta, one key per document ("tgu.stickerdoc[@acct]:<document id>", JSON), written only when new or changed and
+ * before the list is answered, so the picker's thumbnails and sends work on any instance.
+ * A file reference expires now and then (FILE_REFERENCE_EXPIRED): the sticker's own set (named in its
+ * DocumentAttributeSticker) is asked for again, else the recent and favorite lists, and the call is retried once.
+ */
+
+export type StickerItem = { id: string; emoji: string; mime: string; width?: number; height?: number };
+export type StickerLists = { recent: StickerItem[]; faved: StickerItem[]; sets: { id: string; title: string; items: StickerItem[] }[] };
+
+/** A sticker document as Telegram needs it back. Ids and hashes as decimal strings, the file reference in base64. */
+type StickerRef = {
+  id: string;
+  accessHash: string;
+  fileReference: string;
+  dcId: number;
+  mimeType: string;
+  size?: number;
+  emoji?: string;
+  /** Its sticker set (InputStickerSetID), to get a fresh file reference. */
+  set?: { id: string; accessHash: string };
+};
+
+const stickerSuffix = (acct: string) => (acct === MAIN ? "" : `@${acct}`);
+const stickerListKey = (acct: string) => `tg.stickers.list${stickerSuffix(acct)}`;
+const stickerDocPrefix = (acct: string) => `tgu.stickerdoc${stickerSuffix(acct)}:`;
+/** How long the picker's list is kept (a list cut short by STICKER_SETS_MS: only a minute, so the next one completes it). */
+const STICKER_LIST_TTL = 10 * 60_000;
+const STICKER_LIST_PARTIAL_TTL = 60_000;
+/** Installed sets fetched for the picker (one GetStickerSet each). */
+const STICKER_SETS_MAX = 20;
+/** Sets still missing this long after the connection is ready are left out of this answer. */
+const STICKER_SETS_MS = 15_000;
+const STICKER_SETS_PARALLEL = 4;
+/** Cap of each first request (recent, favorites, installed sets). With the sets' time (+3 s for the last ones) well under 40 s. */
+const STICKER_LISTS_MS = 12_000;
+/** The list as kept in kv, with when it expires (a sent sticker updates it without giving it more time). */
+type CachedStickerLists = StickerLists & { until?: number };
+
+const GS = globalThis as unknown as { __tgStickerLoads?: Map<string, Promise<StickerLists>>; __tgStickerRefs?: Map<string, StickerRef> };
+/** One list load per account in this instance at a time. */
+const stickerLoads = (GS.__tgStickerLoads ??= new Map());
+/** Refs this instance has seen ("<acct>:<document id>"), so a thumbnail or a send needn't read them back. */
+const stickerRefs = (GS.__tgStickerRefs ??= new Map());
+const STICKER_REFS_MAX = 20_000;
+
+function keepRef(acct: string, r: StickerRef) {
+  if (stickerRefs.size >= STICKER_REFS_MAX) stickerRefs.clear();
+  stickerRefs.set(`${acct}:${r.id}`, r);
+}
+
+const isFileRefError = (e: unknown) => /^FILE_REFERENCE_/.test(errCode(e));
+
+/** A sticker document's picker item and ref, or null when it isn't a sticker. */
+function stickerDocOf(d: Api.TypeDocument): { item: StickerItem; ref: StickerRef } | null {
+  if (!(d instanceof Api.Document)) return null;
+  const attr = d.attributes.find((x): x is Api.DocumentAttributeSticker => x instanceof Api.DocumentAttributeSticker);
+  if (!attr) return null;
+  const dims = d.attributes.find(
+    (x): x is Api.DocumentAttributeVideo | Api.DocumentAttributeImageSize => x instanceof Api.DocumentAttributeVideo || x instanceof Api.DocumentAttributeImageSize,
+  );
+  const id = d.id.toString();
+  const mime = d.mimeType || "application/octet-stream";
+  const set = attr.stickerset instanceof Api.InputStickerSetID ? { id: attr.stickerset.id.toString(), accessHash: attr.stickerset.accessHash.toString() } : undefined;
+  return {
+    item: { id, emoji: attr.alt || "", mime, ...(dims && dims.w > 0 && dims.h > 0 ? { width: dims.w, height: dims.h } : {}) },
+    ref: {
+      id,
+      accessHash: d.accessHash.toString(),
+      fileReference: Buffer.from(d.fileReference).toString("base64"),
+      dcId: d.dcId,
+      mimeType: mime,
+      ...(Number(d.size) > 0 ? { size: Number(d.size) } : {}),
+      ...(attr.alt ? { emoji: attr.alt } : {}),
+      ...(set ? { set } : {}),
+    },
+  };
+}
+
+/** Saves the refs that are new or changed (one meta read for the account's refs, then only the writes needed). */
+async function saveStickerRefs(acct: string, refs: StickerRef[]): Promise<void> {
+  if (!refs.length) return;
+  for (const r of refs) keepRef(acct, r);
+  const prefix = stickerDocPrefix(acct);
+  const stored: Record<string, string | number> = refs.length > 1 ? await metaWithPrefix(prefix) : { [prefix + refs[0].id]: (await getMeta(prefix + refs[0].id)) ?? "" };
+  const changed = refs.filter((r) => stored[prefix + r.id] !== JSON.stringify(r));
+  for (let i = 0; i < changed.length; i += 25) await Promise.all(changed.slice(i, i + 25).map((r) => setMeta(prefix + r.id, JSON.stringify(r))));
+}
+
+/** The ref of a sticker this account has listed (or sent), or null. `docId` must be validated (parseDocId). */
+async function stickerRef(acct: string, docId: string): Promise<StickerRef | null> {
+  const mem = stickerRefs.get(`${acct}:${docId}`);
+  if (mem) return mem;
+  const raw = await getMeta(stickerDocPrefix(acct) + docId);
+  if (typeof raw !== "string") return null;
+  try {
+    const r = JSON.parse(raw) as StickerRef;
+    if (r?.id !== docId || !r.accessHash || typeof r.fileReference !== "string" || !validDc(r.dcId)) return null;
+    keepRef(acct, r);
+    return r;
+  } catch {
+    return null;
+  }
+}
+
+/** Type and emoji of a sticker the account can send (it was in its picker list), or null. */
+export async function stickerInfo(acct: string, docId: string): Promise<{ mime: string; emoji?: string } | null> {
+  const r = await stickerRef(acct, docId);
+  return r ? { mime: r.mimeType, ...(r.emoji ? { emoji: r.emoji } : {}) } : null;
+}
+
+const inputDocumentOf = (r: StickerRef) =>
+  new Api.InputDocument({ id: helpers.returnBigInt(r.id), accessHash: helpers.returnBigInt(r.accessHash), fileReference: Buffer.from(r.fileReference, "base64") });
+
+/** A fresh ref (new file reference) for a sticker: from its own set, else the recent and favorite lists. Null when gone. */
+async function refreshStickerRef(client: TelegramClient, acct: string, old: StickerRef): Promise<StickerRef | null> {
+  const find = (docs: Api.TypeDocument[]) => docs.map(stickerDocOf).find((s) => s?.ref.id === old.id)?.ref;
+  let fresh: StickerRef | undefined;
+  // Each step capped (GramJS calls have no deadline of their own), so a send or download keeps time for its retry.
+  if (old.set) {
+    const r = await withTimeout(
+      client.invoke(new Api.messages.GetStickerSet({ stickerset: new Api.InputStickerSetID({ id: helpers.returnBigInt(old.set.id), accessHash: helpers.returnBigInt(old.set.accessHash) }), hash: 0 })),
+      10_000,
+      "Getting a sticker set",
+    ).catch(() => null);
+    if (r instanceof Api.messages.StickerSet) fresh = find(r.documents);
+  }
+  if (!fresh) {
+    const zero = helpers.returnBigInt(0);
+    const [recent, faved] = await Promise.all([
+      withTimeout(client.invoke(new Api.messages.GetRecentStickers({ hash: zero })), 10_000, "Getting recent stickers").catch(() => null),
+      withTimeout(client.invoke(new Api.messages.GetFavedStickers({ hash: zero })), 10_000, "Getting favorite stickers").catch(() => null),
+    ]);
+    fresh = find([...(recent instanceof Api.messages.RecentStickers ? recent.stickers : []), ...(faved instanceof Api.messages.FavedStickers ? faved.stickers : [])]);
+  }
+  if (!fresh) return null;
+  await saveStickerRefs(acct, [fresh]).catch((e) => console.error("[telegram account] couldn't save a sticker:", (e as Error).message));
+  return fresh;
+}
+
+/**
+ * Asks Telegram for the picker's lists; `complete` is false when something was left out for now (time ran out, a flood
+ * wait, a list that failed). A set Telegram refuses (a 400 such as STICKERSET_INVALID: deleted, but still listed) is
+ * simply left out: asking again a minute later wouldn't bring it back.
+ * GramJS calls have no deadline of their own (they wait through reconnects and short flood waits), so each one is
+ * capped: a stuck one leaves its part out instead of losing the whole answer to withTelegram's timeout.
+ */
+async function fetchStickerLists(client: TelegramClient, ctx: Ctx): Promise<{ lists: StickerLists; refs: StickerRef[]; complete: boolean }> {
+  const zero = helpers.returnBigInt(0);
+  let complete = true;
+  const first = <T>(p: Promise<T>, what: string) =>
+    withTimeout(p, STICKER_LISTS_MS, what).catch((e: unknown) => {
+      complete = false;
+      console.error("[telegram account] stickers:", errCode(e));
+      return e instanceof Error ? e : new Error(errCode(e));
+    });
+  const [recent, faved, all] = await Promise.all([
+    first(client.invoke(new Api.messages.GetRecentStickers({ hash: zero })), "Getting recent stickers"),
+    first(client.invoke(new Api.messages.GetFavedStickers({ hash: zero })), "Getting favorite stickers"),
+    first(client.invoke(new Api.messages.GetAllStickers({ hash: zero })), "Getting sticker sets"),
+  ]);
+  // Nothing at all: fail (nothing is cached), rather than answer an empty picker for minutes.
+  if (recent instanceof Error && faved instanceof Error && all instanceof Error) throw all;
+  const refs = new Map<string, StickerRef>();
+  const items = (docs: Api.TypeDocument[]) => {
+    const out: StickerItem[] = [];
+    const seen = new Set<string>();
+    for (const d of docs) {
+      const s = stickerDocOf(d);
+      if (!s || seen.has(s.item.id)) continue;
+      seen.add(s.item.id);
+      refs.set(s.ref.id, s.ref);
+      out.push(s.item);
+    }
+    return out;
+  };
+  const lists: StickerLists = {
+    recent: recent instanceof Api.messages.RecentStickers ? items(recent.stickers) : [],
+    faved: faved instanceof Api.messages.FavedStickers ? items(faved.stickers) : [],
+    sets: [],
+  };
+  const installed = all instanceof Api.messages.AllStickers ? all.sets.filter((s) => !s.archived && !s.masks && !s.emojis) : [];
+  const wanted = installed.slice(0, STICKER_SETS_MAX);
+  // Per set: its items, "skip" when Telegram refused it for good (left out), null when not got this time.
+  const got: (StickerLists["sets"][number] | "skip" | null)[] = wanted.map(() => null);
+  const until = Date.now() + STICKER_SETS_MS;
+  let next = 0;
+  let stop = false;
+  const worker = async () => {
+    while (!stop && next < wanted.length && Date.now() < until && !ctx.aborted) {
+      const i = next++;
+      const s = wanted[i];
+      try {
+        const r = await withTimeout(
+          client.invoke(new Api.messages.GetStickerSet({ stickerset: new Api.InputStickerSetID({ id: s.id, accessHash: s.accessHash }), hash: 0 })),
+          Math.max(1_000, until - Date.now() + 3_000),
+          "Getting a sticker set",
+        );
+        got[i] = r instanceof Api.messages.StickerSet ? { id: s.id.toString(), title: s.title, items: items(r.documents) } : "skip";
+      } catch (e) {
+        // A flood wait: leave the other sets for next time rather than make it longer.
+        if (floodSeconds(e) != null) stop = true;
+        else if ((e as { code?: unknown })?.code === 400) got[i] = "skip";
+        console.error("[telegram account] sticker set:", errCode(e));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(STICKER_SETS_PARALLEL, wanted.length) }, worker));
+  lists.sets = got.filter((s): s is StickerLists["sets"][number] => s !== null && s !== "skip" && s.items.length > 0);
+  return { lists, refs: [...refs.values()], complete: complete && got.every((s) => s !== null) };
+}
+
+async function loadStickerLists(acct: string): Promise<StickerLists> {
+  const { lists, refs, complete } = await withTelegram(acct, (client, ctx) => fetchStickerLists(client, ctx), {
+    waitMs: 15_000,
+    timeoutMs: 40_000,
+    what: "Getting stickers from Telegram",
+  });
+  // Before answering: the browser asks for thumbnails right away, maybe from another instance.
+  try {
+    await saveStickerRefs(acct, refs);
+  } catch (e) {
+    // Other instances couldn't find these stickers: answer (this instance has them in memory) but don't keep the
+    // list, so the next look saves them again.
+    console.error("[telegram account] couldn't save stickers:", (e as Error).message);
+    return lists;
+  }
+  const ttl = complete ? STICKER_LIST_TTL : STICKER_LIST_PARTIAL_TTL;
+  await kvSet<CachedStickerLists>(stickerListKey(acct), { ...lists, until: Date.now() + ttl }, ttl).catch(() => {});
+  return lists;
+}
+
+/**
+ * The account's stickers for the picker, from kv when asked for in the last ~10 minutes (unless `fresh`).
+ * Throws TelegramBusyError when another instance holds the account for more than ~15 s.
+ * Worst case ≈ DESTROY_MS + 15 s wait + CONNECT_MS + 40 s + DESTROY_MS ≈ 90 s, plus saving the refs.
+ */
+export async function telegramStickers(acct: string, fresh = false): Promise<StickerLists> {
+  if (!fresh) {
+    const cached = await kvGet<CachedStickerLists>(stickerListKey(acct)).catch(() => undefined);
+    if (cached) return { recent: cached.recent, faved: cached.faved, sets: cached.sets };
+  }
+  let p = stickerLoads.get(acct);
+  if (!p) {
+    const mine = loadStickerLists(acct);
+    p = mine;
+    stickerLoads.set(acct, mine);
+    const done = () => {
+      if (stickerLoads.get(acct) === mine) stickerLoads.delete(acct);
+    };
+    mine.then(done, done);
+  }
+  return p;
+}
+
+/**
+ * Puts a sent sticker first in the cached recent list, so the picker shows it there next time. Best effort.
+ * The list keeps the time it had left: sending stickers doesn't keep an old (or partial) list from being asked for again.
+ */
+async function noteRecentSticker(acct: string, r: StickerRef) {
+  const key = stickerListKey(acct);
+  const cached = await kvGet<CachedStickerLists>(key);
+  const left = (cached?.until ?? 0) - Date.now();
+  if (!cached || left < 5_000) return;
+  const item = [...cached.recent, ...cached.faved, ...cached.sets.flatMap((s) => s.items)].find((i) => i.id === r.id) ?? { id: r.id, emoji: r.emoji ?? "", mime: r.mimeType };
+  await kvSet<CachedStickerLists>(key, { ...cached, recent: [item, ...cached.recent.filter((i) => i.id !== r.id)].slice(0, 30) }, left);
+}
+
+/**
+ * Removes an account's picker data on sign-out: its kept list, its stickers' refs (in meta and in this instance's
+ * memory). The account id may be used again by the next sign-in ("main" always is), which must not see these.
+ * (The sticker files themselves are shared by every account and stay.)
+ */
+async function forgetStickers(acct: string) {
+  stickerLoads.delete(acct);
+  for (const k of [...stickerRefs.keys()]) if (k.startsWith(`${acct}:`)) stickerRefs.delete(k);
+  await kvDel(stickerListKey(acct)).catch(() => {});
+  await deleteMeta(stickerDocPrefix(acct), true);
+}
+
+/**
+ * A sticker's file (for the picker's thumbnails), downloaded with the account's connection by its stored ref.
+ * Null when Telegram no longer has it; "no-ref" when the account has no ref for it here (never listed, or its save
+ * failed: not worth remembering, the next look may find it). Throws like downloadMessageMedia.
+ */
+export async function downloadStickerFile(acct: string, docId: string): Promise<{ data: Buffer; mime: string; name: string } | null | "too-large" | "no-ref"> {
+  const ref = await stickerRef(acct, docId);
+  if (!ref) return "no-ref";
+  if (ref.size && ref.size > MAX_UPLOAD_BYTES) return "too-large";
+  const get = (client: TelegramClient, r: StickerRef) =>
+    client.downloadFile(
+      new Api.InputDocumentFileLocation({ id: helpers.returnBigInt(r.id), accessHash: helpers.returnBigInt(r.accessHash), fileReference: Buffer.from(r.fileReference, "base64"), thumbSize: "" }),
+      // Stickers are small (≤ 512 KB): one request each.
+      { dcId: r.dcId, partSizeKb: 512 },
+    );
+  return withTelegram(
+    acct,
+    async (client) => {
+      let r = ref;
+      let data: string | Buffer | undefined;
+      try {
+        data = await get(client, r);
+      } catch (e) {
+        if (!isFileRefError(e)) throw e;
+        const fresh = await refreshStickerRef(client, acct, r);
+        if (!fresh) return null;
+        r = fresh;
+        data = await get(client, r);
+      }
+      if (!Buffer.isBuffer(data) || !data.length) return null;
+      return { data, mime: r.mimeType, name: `sticker-${docId}.${stickerExt(r.mimeType)}` };
+    },
+    { waitMs: 20_000, timeoutMs: 60_000, what: "Downloading from Telegram" },
+  );
+}
+
+/** Where the picker's copy of a sticker is served (stored once under media/tg/stickers/<document id>, like received ones). */
+export const stickerFileUrl = (acct: string, docId: string) => `/api/telegram/stickers/file?id=${docId}${acctParam(acct)}`;
+
+/**
+ * The attachment of a sticker we send: while sending it points at the picker's copy; once Telegram gave the message
+ * (`externalId` "<peer>:<message>") at the message's file, as received stickers do. Both are the same stored file.
+ */
+export function sentStickerAttachment(acct: string, s: { id: string; mime?: string; emoji?: string }, externalId?: string): Attachment {
+  const msg = /^(-?\d+):(\d+)$/.exec(externalId ?? "");
+  return {
+    kind: "sticker",
+    url: msg ? `${telegramMediaUrl(acct, msg[1], msg[2])}&sticker=${s.id}` : stickerFileUrl(acct, s.id),
+    label: `${s.emoji ?? ""} Sticker`.trim(),
+    ...(s.mime ? { mime: s.mime } : {}),
+    ...(s.emoji ? { emoji: s.emoji } : {}),
+  };
+}
+
+/**
+ * Sends a sticker (one the account listed in its picker) from your account. Returns "<peer>:<message id>" like the
+ * other sends. On FILE_REFERENCE_EXPIRED the reference is refreshed and the send tried once more.
+ */
+export async function sendTelegramUserSticker(acct: string, peerId: string, docId: string): Promise<string> {
+  const ref = await stickerRef(acct, docId);
+  if (!ref) throw new Error(platform.tgStickerGone.en);
+  // Set as soon as Telegram took it: whatever happens after (a slow extra step, the call's timeout), it was sent.
+  let sent: string | undefined;
+  let sentRef = ref;
+  try {
+    await withTelegram(
+      acct,
+      async (client) => {
+        const peer = await resolvePeer(client, acct, peerId);
+        const send = async (r: StickerRef) => {
+          const request = new Api.messages.SendMedia({ peer, media: new Api.InputMediaDocument({ id: inputDocumentOf(r) }), message: "", randomId: helpers.generateRandomBigInt() });
+          const result = await client.invoke(request);
+          const m = client._getResponseMessage(request, result, peer);
+          if (m instanceof Api.Message) return m.id;
+          // Not matched by its random id: the new message in the answer that is this sticker.
+          const updates = result instanceof Api.Updates || result instanceof Api.UpdatesCombined ? result.updates : [];
+          for (const u of updates) {
+            if ((u instanceof Api.UpdateNewMessage || u instanceof Api.UpdateNewChannelMessage) && u.message instanceof Api.Message && u.message.out) {
+              const media = u.message.media;
+              if (media instanceof Api.MessageMediaDocument && media.document instanceof Api.Document && media.document.id.toString() === r.id) return u.message.id;
+            }
+          }
+          throw new Error(platform.tgStickerNoId.en);
+        };
+        let r = ref;
+        let id: number;
+        try {
+          id = await send(r);
+        } catch (e) {
+          if (!isFileRefError(e)) throw e;
+          const fresh = await refreshStickerRef(client, acct, r);
+          if (!fresh) throw new Error(platform.tgStickerGone.en);
+          r = fresh;
+          id = await send(r);
+        }
+        sent = `${peerId}:${id}`;
+        sentRef = r;
+        // As Telegram's apps do: it shows first in the account's recently used stickers (also in the picker here).
+        // Capped: GramJS may wait through a reconnect or a flood wait, and the sticker is already sent.
+        await withTimeout(client.invoke(new Api.messages.SaveRecentSticker({ id: inputDocumentOf(r), unsave: false })), 5_000, "Saving a recent sticker").catch(() => {});
+      },
+      // Room for a refreshed file reference (its set, else the recent and favorite lists) and a second send.
+      { timeoutMs: 50_000, what: "Sending to Telegram" },
+    );
+  } catch (e) {
+    if (sent === undefined) throw e;
+    console.error("[telegram account] after sending a sticker:", errCode(e));
+  }
+  if (sent === undefined) throw new Error(platform.tgStickerNoId.en);
+  await withTimeout(noteRecentSticker(acct, sentRef), 5_000, "Noting a recent sticker").catch(() => {});
+  return sent;
+}
+
 /**
  * Your own Telegram profile (name, @username, bio, big photo), or null when not connected.
  * GramJS calls have no deadline of their own (they wait through reconnects and short flood waits),
@@ -1982,6 +2381,7 @@ export async function logoutTelegramUser(acct: string): Promise<void> {
   await Promise.all([K.session, K.me, K.uid, K.owner, K.connectedAt, K.error, K.syncLast, K.syncError, K.folders, K.foldersAt, K.muteDefaults].map((k) => deleteMeta(k)));
   for (const conv of await listConversations()) if (conv.platform === "telegram" && conv.source === "user" && accountOf(conv) === acct) await deleteConversation(conv.id);
   for (const prefix of [K.hist, K.peer, K.top, K.readPending, K.want]) await deleteMeta(prefix, true);
+  await forgetStickers(acct);
   if (acct !== MAIN) await lockLogin(async () => saveAccounts((await listAccounts()).filter((a) => a !== acct)));
   await publish({ type: "reset" });
 }

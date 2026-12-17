@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Platform } from "@/lib/types";
 import { formatBytes, formatDuration } from "./Attachments";
+import { EmojiPicker, type StickerPick } from "./EmojiPicker";
 import { Icon, paths, platformBg, platformName } from "./icons";
 import { useT } from "./LanguageProvider";
 import { common } from "@/lib/i18n/common";
@@ -10,6 +11,8 @@ import { inbox } from "@/lib/i18n/inbox";
 
 const MAX_BYTES = 50 * 1024 * 1024;
 const MAX_RECORD_SECONDS = 10 * 60;
+/** The emoji button's smiley (drawn like the other icons). */
+const SMILEY = "M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18ZM8.5 14a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01";
 
 export interface Outgoing {
   text: string;
@@ -20,6 +23,8 @@ export interface Outgoing {
   /** Video size in pixels. */
   width?: number;
   height?: number;
+  /** A sticker from the picker, sent on its own (Telegram account chats). */
+  sticker?: StickerPick;
 }
 
 interface Recording {
@@ -60,17 +65,21 @@ function mediaInfo(f: File): Promise<Pick<Outgoing, "duration" | "width" | "heig
 }
 
 /**
- * Message box: text, one attached file (paperclip, paste or drag and drop) and voice messages (mic).
+ * Message box: text, one attached file (paperclip, paste or drag and drop), voice messages (mic), emoji (smiley:
+ * the picker puts them in the text) and, in your Telegram accounts' chats, stickers (sent at once from the picker).
  * onSend resolves to an error message, or null when the message was accepted.
  */
 export function Composer({
   platform,
   demo,
+  stickerAcct,
   onSend,
   fileRef,
 }: {
   platform: Platform;
   demo?: boolean;
+  /** Your Telegram account whose stickers the picker offers (that account's chats only). */
+  stickerAcct?: string;
   onSend: (m: Outgoing, onProgress: (p: number) => void) => Promise<string | null>;
   /** Lets the chat view hand over a file dropped anywhere on it. */
   fileRef: React.RefObject<((f: File) => void) | null>;
@@ -88,6 +97,17 @@ export function Composer({
   /** A recorded voice message that didn't go out; it sits in the file slot until it's sent or removed. */
   const [voice, setVoice] = useState<{ file: File; duration: number } | null>(null);
   const recRef = useRef<Recording | null>(null);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const pickerButton = useRef<HTMLButtonElement>(null);
+  /** Where the caret goes once an inserted emoji is in the text box. */
+  const caret = useRef<number | null>(null);
+  /**
+   * Where the last emoji went in (and the text it made), for the next one while the box hasn't the focus: React
+   * setting the value of a box without the focus moves its caret to the end (touch screens, keyboard closed).
+   */
+  const lastCaret = useRef<{ at: number; value: string } | null>(null);
+  /** Stickers picked while another message is still sending go out after it, in order. */
+  const stickerQueue = useRef<Promise<void>>(Promise.resolve());
   // Refs, not state: they must block a second click or key press before React re-renders.
   const busyRef = useRef(false);
   const startingRef = useRef(false);
@@ -138,6 +158,52 @@ export function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rec]);
 
+  // After an emoji went in: the caret right after it (and the focus back, except on touch screens, where the
+  // keyboard would cover the picker; there the box keeps the focus it had).
+  useLayoutEffect(() => {
+    const at = caret.current;
+    const el = input.current;
+    if (at === null || !el) return;
+    caret.current = null;
+    const fine = !window.matchMedia("(pointer: coarse)").matches;
+    if (fine) el.focus();
+    // (Setting the caret of a box without the focus may give it the focus on some phones: only when it has it.)
+    if (fine || document.activeElement === el) el.setSelectionRange(at, at);
+  }, [text]);
+
+  /** Puts an emoji into the text at the caret (replacing a selection). */
+  function insertEmoji(e: string) {
+    const el = input.current;
+    const cur = el?.value ?? text;
+    const last = lastCaret.current;
+    // The box lost the focus since the last emoji and nothing changed: its own caret is at the end now, not where that one went.
+    const kept = el && document.activeElement !== el && last && last.value === cur && last.at <= cur.length ? last.at : null;
+    const start = kept ?? el?.selectionStart ?? cur.length;
+    const end = kept ?? el?.selectionEnd ?? cur.length;
+    const next = cur.slice(0, start) + e + cur.slice(end);
+    caret.current = start + e.length;
+    lastCaret.current = { at: start + e.length, value: next };
+    setText(next);
+  }
+
+  /**
+   * Sends a sticker from the picker (no text); the picker closes. While another message is still sending, it waits
+   * for it (up to a minute) instead of being dropped; stickers picked meanwhile go out in the order picked.
+   */
+  function sendSticker(s: StickerPick) {
+    if (recRef.current) return;
+    setEmojiOpen(false);
+    stickerQueue.current = stickerQueue.current.then(async () => {
+      const until = Date.now() + 60_000;
+      while (busyRef.current && mounted.current && Date.now() < until) await new Promise((r) => setTimeout(r, 150));
+      if (!mounted.current) return;
+      if (busyRef.current) return setError(t(inbox.stickerWaitTooLong));
+      await submit({ text: "", sticker: s });
+    }).catch(() => {});
+  }
+
+  const closePicker = useCallback(() => setEmojiOpen(false), []);
+
   /** Sends one message; returns false (and shows why) when it didn't go out. Only one send at a time. */
   async function submit(m: Outgoing) {
     if (busyRef.current) return false;
@@ -168,6 +234,7 @@ export function Composer({
     // moment, and anything typed meanwhile must not be wiped when the send starts.
     setText("");
     setFile(null);
+    setEmojiOpen(false);
     busyRef.current = true; // until submit takes over
     if (f) setProgress(0); // shows as busy while the details are read
     let info: Pick<Outgoing, "duration" | "width" | "height"> = {};
@@ -267,7 +334,10 @@ export function Composer({
   const canSend = !busy && (Boolean(text.trim()) || Boolean(file));
 
   return (
-    <footer className="pb-bar border-t border-line bg-surface px-2 pt-2 sm:px-4 sm:pt-3">
+    <footer className="pb-bar relative border-t border-line bg-surface px-2 pt-2 sm:px-4 sm:pt-3">
+      {emojiOpen && !rec && (
+        <EmojiPicker stickerAcct={stickerAcct} onEmoji={insertEmoji} onSticker={sendSticker} onClose={closePicker} toggle={pickerButton} />
+      )}
       <div>
       {error && (
         <div role="alert" className="mb-2 flex items-start gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
@@ -324,12 +394,28 @@ export function Composer({
             >
               <Icon d={paths.paperclip} className="size-5" />
             </button>
+            <button
+              ref={pickerButton}
+              type="button"
+              // Doesn't take the focus from the text box (its caret is where an emoji goes).
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setEmojiOpen((o) => !o)}
+              aria-label={t(stickerAcct ? inbox.emojiAndStickersButton : inbox.emojiButton)}
+              aria-expanded={emojiOpen}
+              title={t(stickerAcct ? inbox.emojiAndStickersButton : inbox.emojiButton)}
+              className={`-ml-2 grid size-11 shrink-0 place-items-center rounded-full transition hover:bg-paper hover:text-ink ${emojiOpen ? "bg-paper text-ink" : "text-muted"}`}
+            >
+              <Icon d={SMILEY} className="size-5" />
+            </button>
             <div className="flex-1 rounded-2xl bg-paper px-4 py-2.5 focus-within:ring-2 focus-within:ring-messenger/25">
               <textarea
                 ref={input}
                 rows={1}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
+                // The user put the caret somewhere: that's where the next emoji goes.
+                onFocus={() => (lastCaret.current = null)}
+                onSelect={() => (lastCaret.current = null)}
                 onPaste={(e) => {
                   // Office apps and web pages put text and a picture of it on the clipboard: paste the text.
                   if (e.clipboardData.types.includes("text/plain")) return;
